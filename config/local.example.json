@@ -1,0 +1,18 @@
+{
+  "state_dir": "~/.cli-mesh/state",
+  "worktree_root": "~/.cli-mesh/worktrees",
+  "claude": {
+    "executable": "claude",
+    "config_dir": "~/.claude",
+    "usage_helper": null
+  },
+  "agy": {
+    "executable": "agy",
+    "settings_dir": "~/.gemini"
+  },
+  "browser": {
+    "profile_dir": "~/.cli-mesh/browser-profile",
+    "debug_port": 9222,
+    "target_url": "https://example.com"
+  }
+}

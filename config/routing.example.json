@@ -1,0 +1,47 @@
+{
+  "limits": {
+    "codex": 2,
+    "claude": 1,
+    "agy": 1
+  },
+  "timeout_ms": {
+    "code_review": 240000,
+    "quick_check": 240000,
+    "deep_analysis": 360000,
+    "code_implement": 360000
+  },
+  "cooldown_ms": 300000,
+  "nodes": {
+    "claude": {
+      "model": "sonnet",
+      "effort": "medium"
+    },
+    "agy": {
+      "model": "gemini-4-hydrogen-low",
+      "effort": "low",
+      "useG1Credits": false,
+      "manual_quota_override_until": null
+    }
+  },
+  "intents": {
+    "code_review": [
+      "claude",
+      "agy",
+      "codex"
+    ],
+    "deep_analysis": [
+      "claude",
+      "codex"
+    ],
+    "quick_check": [
+      "agy",
+      "codex"
+    ],
+    "code_implement": [
+      "claude",
+      "agy",
+      "codex"
+    ]
+  },
+  "budget_mode": "normal"
+}

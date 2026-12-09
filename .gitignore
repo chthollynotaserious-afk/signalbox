@@ -1,0 +1,20 @@
+# Local configuration (contains machine-specific paths and settings)
+config/routing.json
+config/local.json
+docs/COLLABORATION-GUIDE.md
+
+# Runtime state, leases, and traces
+node-health.json
+traces/
+leases/
+.state-lock/
+*.jsonl
+*.zip
+
+# Test artifacts
+.test-*/
+coverage/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
