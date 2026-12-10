@@ -4,7 +4,7 @@
 
 零依赖的本地多代理 CLI 调度器（Zero-dependency Local Multi-Agent CLI Dispatcher）。
 
-信号楼不驾驶列车。它只决定哪一条进路可以开放、哪一段轨道此刻被占用，并在条件不明时保持红灯。signalbox 对本地 CLI 做同样的事：把任务排定到已登录的第一方订阅 CLI（如 Claude Code、Antigravity / AGY CLI、Codex 等主控端），在多个进程之间联锁槽位，在任何可能产生额外扣费的路径上直接断开。
+信号楼不驾驶列车。它只决定哪一条进路可以开放、哪一段轨道此刻被占用，并在条件不明时保持红灯。signalbox 对本地 CLI 做同样的事：把任务排定到已登录的第一方订阅 CLI（如 Claude Code、Antigravity / AGY CLI、Codex 等主控端），在多个进程之间联锁槽位，让任何可能产生额外扣费的路径保持关闭。
 
 具体而言，它内置**防额外扣费硬锁**、**跨进程并发槽位控制（`2+1+1`）**、**节点熔断冷却**、**Git Worktree 写隔离**以及**主控二次证据验收闭环**。
 
@@ -16,7 +16,7 @@
 
 | 隐喻 | 对应机制 | 实现位置 |
 | --- | --- | --- |
-| **The Tablet**（路牌） | 跨进程槽位锁：原子目录锁（`.state-lock`）与租约文件（`leases/`）。持有租约者才可进入区间，并发上限为 `codex: 2`、`claude: 1`、`agy: 1`。 | `src/dispatch.cjs` |
+| **The Tablet**（路牌） | 跨进程槽位锁：原子目录锁（`.state-lock`）与租约文件（`leases/`）。持有租约者才可进入区间。 | `src/dispatch.cjs` |
 | **The Siding**（侧线） | 写任务（`require_write: true`）在独立的 Git detached worktree 中运行，主线不受影响；`--finish` 时比对 `allowed_paths`，越界即标记 `review_required`。 | `src/dispatch.cjs` |
 | **Deadman's Handle**（死人手柄） | 防扣费 fail-closed 硬锁：无法确认处于第一方订阅、且未显式确认 credits 关闭时，子进程不会启动。 | `src/drivers/claude-cli.cjs`、`src/drivers/agy-cli.cjs` |
 | **Red Aspect**（红灯） | 熔断冷却：节点异常或限流后写入 `node-health.json`，冷却期内显示红灯，请求按链回退。 | `src/dispatch.cjs` |
