@@ -33,11 +33,14 @@ Top-level slots pair with `subagent_policy` in `config/routing.json` to form thr
 2. **Controlled subagent mode (`2 + 1(+1) + 1(+1)`, default)**: each external node keeps one top-level session slot and may spawn at most one internal subagent (`subagent_policy: { "mode": "capped", "max_per_session": 1, "allow_unbounded": false }`).
 3. **Custom unbounded / burn mode (`unbounded`)**: explicitly lifts the internal subagent cap hint for high-headroom subscription burn (`"mode": "unbounded"`, `"allow_unbounded": true`), recording `"subagent_guard": "bypassed"` in the trace log. Setting `"mode": "unbounded"` without `"allow_unbounded": true` fails closed (`unsafe_subagent_policy`). Top-level slot locks (`The Tablet`), fail-closed billing locks (`Deadman's Handle`), and process-tree cleanup (`Red Aspect`) remain mandatory in every mode.
 
+For automated controller loops, enabling `orchestrator_rate_limit` in `config/routing.json` caps live dispatches per sliding 60-minute window via `~/.signalbox/state/orchestrator-rate.json`, returning `status: "quota_guard_tripped"` before spawning if the hourly limit is reached.
+
 ### Deadman's Handle — fail-closed billing guardrails
 A deadman's handle cuts power the instant deliberate operator confirmation is absent. Whenever first-party subscription routing cannot be proved, `signalbox` refuses to spawn:
 
 - **`src/drivers/claude-cli.cjs`**: verifies a first-party `claude.ai` Pro session via `auth status --json`, rejects API keys, injected auth tokens, third-party proxies, gateways, cloud providers, and managed policy overrides, pins safe-mode environment variables (`DISABLE_EXTRA_USAGE_COMMAND=1`, `CLAUDE_CODE_MAX_RETRIES=0`), strips tools to read-only while redacting credentials in output, and blocks before spawning unless `--credits-off-confirmed` is passed explicitly.
 - **`src/drivers/agy-cli.cjs`**: rejects explicit cloud-provider or Google Cloud project configuration, verifies `/usage` subscription quota before inference, and writes an ephemeral per-run session config hard-coding `useG1Credits: false`, `toolPermission: "strict"`, and `allowNonWorkspaceAccess: false` so a run cannot fall back to paid credits.
+- **`src/drivers/generic-cli.cjs`**: declarative adapter for custom local CLIs (`config/nodes.custom.json`). Blocks before spawn whenever `command` or `args_template` contains `_UNVERIFIED_` placeholders, enforces `billing_guard.require_confirmed_flag: true` plus `--credits-off-confirmed`, strips pay-per-use API keys (`strip_env_keys`) from the child environment, locks execution to a fresh Git detached worktree, and supports `extract_last_fence` (see the [Custom Nodes Guide](docs/CUSTOM-NODES.md)).
 
 ### The Siding — detached worktree isolation and scope audit
 The main line is never edited in place while a switch is open. External nodes (`claude`, `agy`) are strictly read-only. Any request with `require_write: true` is shunted off external nodes and handed back to the local controller inside a fresh Git detached worktree under `~/.signalbox/worktrees`. After marshaling and testing edits on the siding, the controller releases the lease with `--finish <lease_token>`. `signalbox` compares every changed and untracked file against `allowed_paths`; any modification outside scope trips `review_required` before anything joins the main line.
@@ -52,24 +55,24 @@ Every dispatch appends an audit record to `~/.signalbox/state/traces/YYYY-MM-DD.
 ## Topology and Layout
 
 ```text
-+--------------------+      JSON (stdin)      +-----------------------------------+
-|  Local Controller  | ---------------------> |    src/dispatch.cjs  (sigbox)     |
-|  (e.g. Codex CLI)  | <--------------------- |  - config & path-scope validation |
-+--------------------+     Receipt (stdout)   |  - The Tablet: lease lock (2+1+1) |
-         |                                    |  - Red Aspect: cooldown, fallback |
-         | require_write: true                |    & process-tree cleanup         |
-         v                                    +-----------------+-----------------+
-+--------------------+                                          |
-|     The Siding     |                         +----------------+----------------+
-| Detached Worktree  |                         |                                 |
-|  (--finish audit)  |                         v                                 v
-+--------------------+           +----------------------------+   +----------------------------+
-                                 | drivers/claude-cli.cjs     |   | drivers/agy-cli.cjs        |
-                                 | - first-party Pro check    |   | - useG1Credits: false      |
-                                 | - Deadman's Handle         |   | - /usage quota pre-check   |
-                                 |   (--credits-off-confirmed)|   | - strict tool & workspace  |
-                                 | - redaction & read-only    |   |   isolation                |
-                                 +----------------------------+   +----------------------------+
++--------------------+   JSON (--json-stdin)   +----------------------------------------+
+|  Local Controller  | ----------------------> |       src/dispatch.cjs  (sigbox)       |
+|  (e.g. Codex CLI)  | <---------------------- |  - config, scope & hourly rate limit   |
++--------------------+     Receipt (stdout)    |  - The Tablet: lease lock (2+1+1)      |
+         |                                     |  - subagent_policy (capped/unbounded)  |
+         | require_write: true                 |  - Red Aspect: cooldown, fallback &    |
+         v                                     |    process-tree cleanup                |
++--------------------+                         +--------------------+-------------------+
+|     The Siding     |                +-----------------------------+-----------------------------+
+| Detached Worktree  |                |                             |                             |
+|  (--finish audit)  |                v                             v                             v
++--------------------+  +--------------------------+  +--------------------------+  +--------------------------+
+                        | drivers/claude-cli.cjs   |  | drivers/agy-cli.cjs      |  | drivers/generic-cli.cjs  |
+                        | - first-party Pro check  |  | - useG1Credits: false    |  | - _UNVERIFIED_ hard block|
+                        | - Deadman's Handle       |  | - /usage quota pre-check |  | - strip_env_keys guard   |
+                        |   --credits-off-confirmed|  | - strict tool & workspace|  | - arg/stdin & last-fence |
+                        | - redaction & read-only  |  |   isolation              |  | - detached worktree lock |
+                        +--------------------------+  +--------------------------+  +--------------------------+
 ```
 
 ### Repository layout
@@ -78,17 +81,20 @@ Every dispatch appends an audit record to `~/.signalbox/state/traces/YYYY-MM-DD.
 signalbox/
 ├── config/
 │   ├── local.example.json                    # Template for local executable paths and runtime dirs
-│   └── routing.example.json                  # Template for routing chains, timeouts, and budget modes
+│   ├── nodes.custom.example.json             # Template for custom generic-cli nodes (_UNVERIFIED_ placeholders)
+│   └── routing.example.json                  # Template for routing chains, timeouts, rate limit, and subagent policy
 ├── docs/
 │   ├── COLLABORATION-GUIDE.example.md        # Multi-agent collaboration and acceptance rules (English)
 │   ├── COLLABORATION-GUIDE.example.zh-CN.md  # Same template in Simplified Chinese
+│   ├── CUSTOM-NODES.md                       # Custom CLI onboarding, --json-stdin, and rate-limit guide
 │   ├── USER-GUIDE.md                         # Terminal operations guide (English)
 │   └── USER-GUIDE.zh-CN.md                   # Same guide in Simplified Chinese
 ├── src/
 │   ├── dispatch.cjs                          # Entry point (leases, cooldown, worktree isolation, traces)
 │   └── drivers/
 │       ├── agy-cli.cjs                       # AGY CLI driver (ephemeral strict config, quota pre-check)
-│       └── claude-cli.cjs                    # Claude Code CLI driver (first-party Pro check, redaction)
+│       ├── claude-cli.cjs                    # Claude Code CLI driver (first-party Pro check, redaction)
+│       └── generic-cli.cjs                   # Declarative generic-cli driver for verified custom nodes
 ├── tests/
 │   └── dispatch.test.cjs                     # Fully offline contract and isolation test suite
 ├── .gitattributes
@@ -103,7 +109,7 @@ signalbox/
 
 ## Quick Start
 
-New to `signalbox`? Start with the [User Guide](docs/USER-GUIDE.md) for the request contract, receipts, and refusal reasons, or read the [Collaboration Guide](docs/COLLABORATION-GUIDE.example.md) for controller-side acceptance rules.
+New to `signalbox`? Start with the [User Guide](docs/USER-GUIDE.md) for the request contract, receipts, and refusal reasons, read the [Collaboration Guide](docs/COLLABORATION-GUIDE.example.md) for controller-side acceptance rules, or see the [Custom Nodes Guide](docs/CUSTOM-NODES.md) to onboard custom CLIs and `--json-stdin` automation loops.
 
 ### 1. Requirements
 
@@ -118,7 +124,7 @@ cp config/routing.example.json config/routing.json
 cp config/local.example.json config/local.json
 ```
 
-> `config/routing.json` and `config/local.json` are listed in `.gitignore` and will not be committed accidentally.
+> `config/routing.json`, `config/local.json`, and `config/nodes.custom.json` are listed in `.gitignore` and will not be committed accidentally.
 
 Runtime state, leases, health records, traces, and worktrees default to `~/.signalbox/`. Edit `config/local.json` or override any path through environment variables:
 
@@ -126,6 +132,7 @@ Runtime state, leases, health records, traces, and worktrees default to `~/.sign
 | --- | --- | --- |
 | `SIGNALBOX_ROUTING_CONFIG` | Path to the routing configuration file | `<repo>/config/routing.json` |
 | `SIGNALBOX_LOCAL_CONFIG` | Path to the local paths configuration file | `<repo>/config/local.json` |
+| `SIGNALBOX_CUSTOM_NODES_CONFIG` | Path to the custom `generic-cli` nodes configuration file | `<repo>/config/nodes.custom.json` |
 | `SIGNALBOX_STATE_DIR` | Directory for leases, health state, and trace logs | `~/.signalbox/state` |
 | `SIGNALBOX_WORKTREE_ROOT` | Root directory for write-task detached worktrees | `~/.signalbox/worktrees` |
 | `SIGNALBOX_CLAUDE_BIN` | Claude CLI executable or command name | `claude` (or default local install path) |
@@ -136,7 +143,7 @@ Runtime state, leases, health records, traces, and worktrees default to `~/.sign
 
 ### 3. Standard request and invocation
 
-Pipe a UTF-8 JSON request to `src/dispatch.cjs` (or `sigbox`) on `stdin`:
+Pipe a UTF-8 JSON request to `src/dispatch.cjs` (or `sigbox --json-stdin`) on `stdin`:
 
 ```json
 {

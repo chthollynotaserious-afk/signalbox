@@ -2,7 +2,7 @@
 
 **English** | [简体中文](COLLABORATION-GUIDE.example.zh-CN.md)
 
-This guide sets out the boundaries of collaboration between a local controller (for example Codex) and external first-party subscription CLIs (Claude, AGY): the hard lock against extra billing, concurrency limits, and the Git worktree acceptance flow. Copy it to `docs/COLLABORATION-GUIDE.md` and adapt it to your environment.
+This guide sets out the boundaries of collaboration between a local controller (for example Codex) and external first-party subscription CLIs (Claude, AGY): the hard lock against extra billing, concurrency limits, and the Git worktree acceptance flow. Copy it to `docs/COLLABORATION-GUIDE.md` and adapt it to your environment. For declarative `generic-cli` custom nodes, `--json-stdin`, and `orchestrator_rate_limit`, see the [Custom Nodes Guide](CUSTOM-NODES.md).
 
 ---
 

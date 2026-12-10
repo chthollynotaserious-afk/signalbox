@@ -1,0 +1,125 @@
+# Custom CLI Nodes and Controller Integration
+
+`signalbox` ships with verified first-party drivers for Claude Code (`src/drivers/claude-cli.cjs`) and AGY (`src/drivers/agy-cli.cjs`). For other local subscription CLIs—such as bundled IDE command-line tools—`signalbox` provides a declarative, fail-closed adapter (`src/drivers/generic-cli.cjs`) configured in `config/nodes.custom.json`.
+
+No unverified third-party command flags are hardcoded in this repository. Templates in `config/nodes.custom.example.json` (`workbuddy`, `zcode`) carry explicit `_UNVERIFIED_` placeholders that block execution before `spawn` until you verify them locally.
+
+---
+
+## 1. Three-step onboarding self-check
+
+Complete all three checks before routing live tasks to a custom node:
+
+### Step 1: Verify single-shot headless invocation and exit codes
+Run the target CLI manually in a throwaway directory to confirm:
+1. The exact local executable name or path (replacing `_UNVERIFIED_*_BIN_`).
+2. The single-turn non-interactive flag (replacing `_UNVERIFIED_HEADLESS_FLAG_`).
+3. Whether the tool accepts prompts via a command argument (`prompt_mode: "arg"` with `{{prompt}}` in `args_template`) or UTF-8 standard input closed immediately on EOF (`prompt_mode: "stdin"` without `{{prompt}}`).
+4. Deterministic exit codes: `0` on success and non-zero on failure.
+
+`src/drivers/generic-cli.cjs` runs with `shell: false` (no shell interpolation) and refuses to spawn whenever `command` or any entry in `args_template` contains `_UNVERIFIED_`.
+
+### Step 2: Configure billing isolation (`billing_guard` and `strip_env_keys`)
+Copy the template to your gitignored local file (or point `SIGNALBOX_CUSTOM_NODES_CONFIG` at your copy):
+
+```bash
+cp config/nodes.custom.example.json config/nodes.custom.json
+```
+
+In each custom node definition:
+- Keep `"require_confirmed_flag": true` under `billing_guard`. Setting it to `false` or omitting it fails closed before `spawn`. On every live run, the caller must pass `--credits-off-confirmed` along with `--allow-node <name>` (or `--allow-custom`).
+- List every pay-per-use API key variable in `billing_guard.strip_env_keys` (for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`). `generic-cli.cjs` removes those keys case-insensitively from the child process environment before spawning so the CLI cannot silently fall back to metered API billing.
+- Execution working directory is locked to a fresh Git detached worktree created under `~/.signalbox/worktrees` and removed once the dispatch completes. `generic-cli.cjs` verifies that `--workdir/.git` is a regular file (a Git worktree pointer) and refuses to execute directly in the main repository root.
+
+### Step 3: Verify with offline mocks and pre-checks
+1. Run the offline suite to verify driver contracts without invoking external tools:
+   ```bash
+   node --test tests/dispatch.test.cjs
+   ```
+2. Add the verified node name to an intent chain in `config/routing.json` (keeping `codex` as the final fallback) and rehearse before sending live prompts:
+   ```bash
+   cat <<'EOF' | node src/dispatch.cjs --json-stdin --dry-run --allow-node workbuddy --credits-off-confirmed
+   {"task_id":"dry-custom-001","intent":"quick_check","allowed_paths":["src/dispatch.cjs"],"context_payload":"check","require_write":false}
+   EOF
+
+   cat <<'EOF' | node src/dispatch.cjs --json-stdin --check --allow-node workbuddy
+   {"task_id":"chk-custom-001","intent":"quick_check","allowed_paths":["src/dispatch.cjs"],"context_payload":"check","require_write":false}
+   EOF
+   ```
+
+---
+
+## 2. Controller pipe contract (`--json-stdin`)
+
+External controllers and automation loops can drive `signalbox` through a single-line JSON pipe via `--json-stdin`:
+
+- **Input (`stdin`)**: one UTF-8 JSON task object (`task_id`, `intent`, `allowed_paths`, `context_payload`, `require_write`), up to 1 MiB.
+- **Output (`stdout`)**: exactly one line of UTF-8 JSON carrying `{ status, node_used, fallback_triggered, exit_reason, output, artifacts }`.
+- `--json-stdin` is mutually exclusive with `--finish <lease_token>` (combining both fails closed with `invalid_flags`).
+
+#### Bash / macOS / Linux
+
+```bash
+cat <<'EOF' | node src/dispatch.cjs --json-stdin --allow-node workbuddy --credits-off-confirmed
+{"task_id":"custom-001","intent":"quick_check","allowed_paths":["src/dispatch.cjs"],"context_payload":"Inspect timeout handling in this snippet.","require_write":false}
+EOF
+```
+
+#### PowerShell (Windows)
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$request = @{
+  task_id = 'custom-001'
+  intent = 'quick_check'
+  allowed_paths = @('src/dispatch.cjs')
+  context_payload = 'Inspect timeout handling in this snippet.'
+  require_write = $false
+} | ConvertTo-Json -Compress
+
+$request | node .\src\dispatch.cjs --json-stdin --allow-node workbuddy --credits-off-confirmed
+```
+
+---
+
+## 3. Orchestrator rate limit (`orchestrator_rate_limit`)
+
+When an automated controller invokes `signalbox` inside a retry loop, a bug in the controller can burn through subscription quota quickly. Enable `orchestrator_rate_limit` in `config/routing.json` to cap live dispatches per sliding 60-minute window:
+
+```json
+"orchestrator_rate_limit": {
+  "enabled": true,
+  "max_dispatches_per_hour": 30
+}
+```
+
+- Dispatch timestamps are stored atomically in `~/.signalbox/state/orchestrator-rate.json` under `.state-lock`.
+- Once the rolling 1-hour count reaches `max_dispatches_per_hour`, `signalbox` halts before spawning any external process, exits with code `1`, and returns:
+  ```json
+  {"status":"quota_guard_tripped","node_used":null,"fallback_triggered":false,"exit_reason":"orchestrator_rate_limit_exceeded","output":null,"artifacts":[]}
+  ```
+- `--dry-run` and `--check` probes do not consume hourly dispatch budget.
+
+---
+
+## 4. Handling mixed-model (auto-routing) IDEs
+
+Some desktop IDE CLIs route requests across multiple underlying models automatically and surround code output with conversational prose or intermediate drafts.
+
+1. **Pin the model explicitly whenever supported.** If the CLI exposes a verified model or reasoning-effort flag, hard-code it inside `args_template` after Step 1 verification so quota burn and output format remain predictable.
+2. **Use `extract_last_fence: true` plus local test gates when model pinning is unavailable.** Enabling `"extract_last_fence": true` instructs `generic-cli.cjs` to discard surrounding chatter and earlier draft blocks, returning only the content inside the last Markdown fenced code block (falling back to trimmed raw output when no fence appears). Treat the extracted result strictly as an unverified candidate patch, and rely on local unit tests, `git diff`, and `--finish` scope auditing as the acceptance gate.
+
+---
+
+## 5. Custom node schema reference
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `driver` | No | Must be `"generic-cli"` (default). |
+| `command` | Yes | Executable name or path. Must not contain `_UNVERIFIED_`. |
+| `args_template` | Yes | String array of arguments. Must not contain `_UNVERIFIED_`. |
+| `prompt_mode` | Yes | `"arg"` (replaces `{{prompt}}` in `args_template`) or `"stdin"` (pipes prompt to `stdin` and closes EOF). |
+| `slots` | No | Top-level cross-process lease cap (`1` or `2`, default `1`). |
+| `billing_guard.require_confirmed_flag` | Yes | Must be `true` (fail-closed). |
+| `billing_guard.strip_env_keys` | No | Environment variable names stripped case-insensitively from child `env`. |
+| `extract_last_fence` | No | Boolean (default `false`). Extracts the last Markdown fenced code block from `stdout`. |
