@@ -86,7 +86,8 @@ signalbox/
 ├── docs/
 │   ├── COLLABORATION-GUIDE.example.md        # Multi-agent collaboration and acceptance rules (English)
 │   ├── COLLABORATION-GUIDE.example.zh-CN.md  # Same template in Simplified Chinese
-│   ├── CUSTOM-NODES.md                       # Custom CLI onboarding, --json-stdin, and rate-limit guide
+│   ├── CUSTOM-NODES.md                       # Custom CLI onboarding, --json-stdin, and rate-limit guide (English)
+│   ├── CUSTOM-NODES.zh-CN.md                 # Same guide in Simplified Chinese
 │   ├── USER-GUIDE.md                         # Terminal operations guide (English)
 │   └── USER-GUIDE.zh-CN.md                   # Same guide in Simplified Chinese
 ├── src/
@@ -109,7 +110,7 @@ signalbox/
 
 ## Quick Start
 
-New to `signalbox`? Start with the [User Guide](docs/USER-GUIDE.md) for the request contract, receipts, and refusal reasons, read the [Collaboration Guide](docs/COLLABORATION-GUIDE.example.md) for controller-side acceptance rules, or see the [Custom Nodes Guide](docs/CUSTOM-NODES.md) to onboard custom CLIs and `--json-stdin` automation loops.
+New to `signalbox`? Start with the [User Guide](docs/USER-GUIDE.md) for the request contract, receipts, and refusal reasons, read the [Collaboration Guide](docs/COLLABORATION-GUIDE.example.md) for controller-side acceptance rules, or see the [Custom Nodes Guide](docs/CUSTOM-NODES.md) ([简体中文](docs/CUSTOM-NODES.zh-CN.md)) to onboard custom CLIs and `--json-stdin` automation loops.
 
 ### 1. Requirements
 

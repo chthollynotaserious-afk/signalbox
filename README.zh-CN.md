@@ -68,6 +68,8 @@ signalbox/
 ├── docs/
 │   ├── COLLABORATION-GUIDE.example.md        # 多代理协作规范与验收手册模板（英文）
 │   ├── COLLABORATION-GUIDE.example.zh-CN.md  # 同一模板的简体中文版
+│   ├── CUSTOM-NODES.md                       # 自定义 CLI 接入、--json-stdin 与限流指南（英文）
+│   ├── CUSTOM-NODES.zh-CN.md                 # 同一指南的简体中文版
 │   ├── USER-GUIDE.md                         # 终端使用指南（英文）
 │   └── USER-GUIDE.zh-CN.md                   # 同一指南的简体中文版
 ├── src/
@@ -89,7 +91,7 @@ signalbox/
 
 ## 快速上手
 
-第一次使用？请先读[使用指南](docs/USER-GUIDE.zh-CN.md)：它讲解请求、回执，以及节点被拒绝时该怎么办。
+第一次使用？请先读[使用指南](docs/USER-GUIDE.zh-CN.md)：它讲解请求、回执，以及节点被拒绝时该怎么办。需要接入自定义 CLI 或使用 `--json-stdin` 自动化循环，请看[自定义节点指南](docs/CUSTOM-NODES.zh-CN.md)。
 
 ### 1. 环境要求
 
