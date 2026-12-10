@@ -50,6 +50,44 @@ function atomic(file, data) {
   fs.renameSync(temp, file);
 }
 
+const LOCK_OWNER_FILE = 'owner.json';
+const LOCK_NO_OWNER_STALE_MS = 10000;
+const LOCK_MAX_AGE_MS = 60000;
+const DEFAULT_HANDOFF_TTL_MS = 4 * 3600000;
+
+function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return e.code === 'EPERM'; }
+}
+
+function lockOwner(lock) {
+  try { return JSON.parse(fs.readFileSync(path.join(lock, LOCK_OWNER_FILE), 'utf8')); }
+  catch { return null; }
+}
+
+// A lock is stale when its owner process is gone, it outlived any sane critical
+// section, or it never got an owner file (crash between mkdir and write).
+function lockIsStale(lock, owner) {
+  if (owner) return !pidAlive(owner.pid) || !(Date.now() - owner.at <= LOCK_MAX_AGE_MS);
+  try { return Date.now() - fs.statSync(lock).mtimeMs > LOCK_NO_OWNER_STALE_MS; }
+  catch { return false; }
+}
+
+function reclaimStaleLock(lock) {
+  const owner = lockOwner(lock);
+  if (!lockIsStale(lock, owner)) return false;
+  // rename is atomic: only one contender can move the directory away.
+  const moved = lock + '.stale-' + randomUUID();
+  try { fs.renameSync(lock, moved); } catch { return false; }
+  if (lockOwner(moved)?.token !== owner?.token) {
+    // The lock was re-acquired between our check and the rename: put it back.
+    try { fs.renameSync(moved, lock); return false; } catch {}
+  }
+  fs.rmSync(moved, { recursive: true, force: true });
+  return true;
+}
+
 async function locked(fn) {
   fs.mkdirSync(state, { recursive: true });
   const lock = path.join(state, '.state-lock');
@@ -58,11 +96,17 @@ async function locked(fn) {
     try { fs.mkdirSync(lock); break; }
     catch (e) {
       if (e.code !== 'EEXIST') throw e;
+      if (reclaimStaleLock(lock)) continue;
       check(Date.now() < until, 'state_lock_busy');
       await sleep(20);
     }
   }
-  try { return fn(); } finally { fs.rmdirSync(lock); }
+  try {
+    fs.writeFileSync(path.join(lock, LOCK_OWNER_FILE), JSON.stringify({ pid: process.pid, at: Date.now(), token: randomUUID() }));
+    return fn();
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
+  }
 }
 
 function validateSubagentPolicy(raw) {
@@ -132,10 +176,57 @@ function slotCap(node, c) {
   return Object.hasOwn(caps, node) ? caps[node] : (c?.custom_nodes?.[node]?.slots ?? 1);
 }
 
+// Defaults match the original hard-coded values; every field is user-configurable
+// in routing.json inside the bounds below.
+const CAP_BOUNDS = { codex: [1, 4], claude: [1, 2], agy: [1, 2] };
+const MODEL_EFFORTS = ['low', 'medium', 'high', 'default'];
+const CLAUDE_MODEL_PATTERN = /^(?:sonnet|haiku|opus|claude-(?:sonnet-(?:4-6|5|5-5)|haiku-5-5|opus-(?:4-[678]|5|5-5)))$/;
+const AGY_MODEL_PATTERN = /^[a-z0-9][a-z0-9.-]*$/i;
+const SUBSCRIPTION_PATTERN = /^[a-z0-9_-]{1,32}$/;
+const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
+
+function applyLimits(limits) {
+  check(limits && typeof limits === 'object' && !Array.isArray(limits), 'unsafe_limits');
+  for (const [n, [min, max]] of Object.entries(CAP_BOUNDS)) {
+    const v = limits[n] ?? { codex: 2, claude: 1, agy: 1 }[n];
+    check(Number.isInteger(v) && v >= min && v <= max, 'unsafe_limits');
+    caps[n] = v;
+  }
+}
+
+function validateNodeSettings(nodes) {
+  const claude = nodes?.claude, agy = nodes?.agy;
+  check(claude && typeof claude === 'object' && agy && typeof agy === 'object', 'unsafe_driver_settings');
+  claude.model = claude.model ?? 'sonnet';
+  claude.effort = claude.effort ?? 'medium';
+  claude.allowed_subscription_types = claude.allowed_subscription_types ?? ['pro'];
+  const subs = claude.allowed_subscription_types;
+  check(
+    typeof claude.model === 'string' && CLAUDE_MODEL_PATTERN.test(claude.model) &&
+    MODEL_EFFORTS.includes(claude.effort) &&
+    Array.isArray(subs) && subs.length >= 1 && subs.length <= 8 &&
+    subs.every(s => typeof s === 'string' && SUBSCRIPTION_PATTERN.test(s)) &&
+    (claude.verified_version === undefined || (typeof claude.verified_version === 'string' && VERSION_PATTERN.test(claude.verified_version))),
+    'unsafe_driver_settings'
+  );
+  agy.model = agy.model ?? 'gemini-4-hydrogen-low';
+  agy.effort = agy.effort ?? 'low';
+  check(
+    typeof agy.model === 'string' && AGY_MODEL_PATTERN.test(agy.model) &&
+    MODEL_EFFORTS.includes(agy.effort) &&
+    agy.useG1Credits === false, // never configurable: billing safety
+    'unsafe_driver_settings'
+  );
+}
+
 function config() {
   check(fs.existsSync(routingFile), 'missing_routing_config');
   const c = read(routingFile);
-  for (const [n, v] of Object.entries(caps)) check(c.limits[n] === v, 'unsafe_limits');
+  applyLimits(c.limits);
+  validateNodeSettings(c.nodes);
+  const handoffTtl = c.handoff_lease_ttl_ms ?? DEFAULT_HANDOFF_TTL_MS;
+  check(Number.isInteger(handoffTtl) && handoffTtl >= 60000 && handoffTtl <= 7 * 86400000, 'invalid_handoff_ttl');
+  c.handoff_lease_ttl_ms = handoffTtl;
   c.subagent_policy = validateSubagentPolicy(c.subagent_policy);
   c.orchestrator_rate_limit = validateRateLimit(c.orchestrator_rate_limit);
   c.custom_nodes = loadCustomNodes(c.custom_nodes);
@@ -155,14 +246,6 @@ function config() {
     'invalid_quota_override'
   );
   check(Number.isInteger(c.cooldown_ms) && c.cooldown_ms > 0 && c.cooldown_ms <= 86400000, 'unsafe_cooldown');
-  check(
-    c.nodes.claude.model === 'sonnet' &&
-    c.nodes.claude.effort === 'medium' &&
-    c.nodes.agy.model === 'gemini-4-hydrogen-low' &&
-    c.nodes.agy.effort === 'low' &&
-    c.nodes.agy.useG1Credits === false,
-    'unsafe_driver_settings'
-  );
   for (const chain of Object.values(c.intents)) {
     check(
       Array.isArray(chain) &&
@@ -203,18 +286,43 @@ function health(c) {
   return h;
 }
 
+// Quarantined leases (a driver tree that could not be proven dead) are never
+// reclaimed automatically. Driver leases die with their dispatch process;
+// controller handoff leases outlive it, so they expire by TTL instead.
+function leaseIsStale(data, c) {
+  if (!data || typeof data !== 'object' || data.quarantined === true) return false;
+  if (data.handoff === true || Array.isArray(data.allowed_paths)) {
+    const at = Number.isFinite(data.handoff_at) ? data.handoff_at : Date.parse(data.started);
+    return Number.isFinite(at) && Date.now() - at > c.handoff_lease_ttl_ms;
+  }
+  return !pidAlive(data.pid);
+}
+
+function reclaimStaleLease(file, c) {
+  let data;
+  try { data = read(file); } catch { return null; }
+  if (!leaseIsStale(data, c)) return null;
+  try { fs.unlinkSync(file); } catch (e) { if (e.code !== 'ENOENT') return null; }
+  // The worktree of an abandoned handoff is left in place: it may hold unreviewed work.
+  return { abandoned_worktree: data.tree?.worktree ?? null };
+}
+
 function acquire(node, t, c) {
   const h = health(c);
   if (h[node]?.until > Date.now()) return { reason: 'cooldown' };
   const dir = path.join(state, 'leases');
   fs.mkdirSync(dir, { recursive: true });
   const maxSlots = slotCap(node, c);
+  let reclaimed = null;
   for (let i = 0; i < maxSlots; i++) {
     const file = path.join(dir, node + '-' + i + '.json');
-    if (fs.existsSync(file)) continue;
+    if (fs.existsSync(file)) {
+      reclaimed = reclaimStaleLease(file, c);
+      if (!reclaimed) continue;
+    }
     const data = { node, token: randomUUID(), task_id: t.task_id, pid: process.pid, started: new Date().toISOString() };
     atomic(file, data);
-    return { file, data };
+    return { file, data, reclaimed };
   }
   return { reason: 'busy' };
 }
@@ -306,6 +414,10 @@ function driver(node, c, input, probe, timeout, workdir = null) {
     if (!isClaude && Date.parse(override) > Date.now()) args.push('--manual-quota-override-until', override);
     if (probe) args.push('--check');
     else if (isClaude) args.push('--credits-off-confirmed');
+    if (isClaude) {
+      args.push('--allowed-subscription-types', c.nodes.claude.allowed_subscription_types.join(','));
+      if (c.nodes.claude.verified_version) args.push('--verified-version', c.nodes.claude.verified_version);
+    }
   }
   const cleanupTmp = () => {
     if (tmpCfg) {
@@ -377,7 +489,7 @@ function driver(node, c, input, probe, timeout, workdir = null) {
       } else {
         if (probe && code === 0 && r?.model === model && r.effort === effort && typeof r.cliVersion === 'string') {
           const passed = isClaude
-            ? r.loggedIn === true && r.authMethod === 'claude.ai' && r.apiProvider === 'firstParty' && r.subscriptionType === 'pro'
+            ? r.loggedIn === true && r.authMethod === 'claude.ai' && r.apiProvider === 'firstParty' && c.nodes.claude.allowed_subscription_types.includes(r.subscriptionType)
             : r.status === 'SUCCESS' && (
               r.quota?.some(g => g.remaining?.some(b => b.fraction > 0)) ||
               (override && r.manualQuotaOverrideUntil === override && Date.parse(override) > Date.now())
@@ -442,12 +554,13 @@ async function route(t, c, opts, decisions) {
     }
     const lease = await locked(() => acquire(node, t, c));
     if (lease.reason) { step.reason = lease.reason; continue; }
+    if (lease.reclaimed) step.stale_lease_reclaimed = lease.reclaimed;
     if (node === 'codex') {
       let tree;
       try {
         if (t.require_write) tree = allocateTree();
         const artifacts = tree ? [diff(tree, t.allowed_paths)] : [];
-        await locked(() => atomic(lease.file, { ...lease.data, tree, allowed_paths: t.allowed_paths }));
+        await locked(() => atomic(lease.file, { ...lease.data, handoff: true, handoff_at: Date.now(), tree, allowed_paths: t.allowed_paths }));
         step.reason = 'controller_handoff';
         return receipt('handoff_required', node, i > 0, step.reason, { lease_token: lease.data.token }, artifacts);
       } catch (e) {
@@ -484,7 +597,8 @@ async function route(t, c, opts, decisions) {
         h[node] = { failed_at: new Date().toISOString(), until: Date.now() + c.cooldown_ms, reason: result.reason };
         atomic(path.join(state, 'node-health.json'), h);
       }
-      if (!result.quarantine) release(lease);
+      if (result.quarantine) atomic(lease.file, { ...lease.data, quarantined: true });
+      else release(lease);
     });
     if (!result.reason) return receipt(opts.check ? 'checked' : 'completed', node, i > 0, opts.check ? 'preflight_passed' : 'completed', result.output);
   }
@@ -494,7 +608,8 @@ async function route(t, c, opts, decisions) {
 async function finish(token) {
   check(tokenPattern.test(token), 'invalid_lease_token');
   return locked(() => {
-    for (let i = 0; i < caps.codex; i++) {
+    // finish runs without routing.json, so scan lease files instead of trusting a cap.
+    for (let i = 0; i < CAP_BOUNDS.codex[1]; i++) {
       const file = path.join(state, 'leases', 'codex-' + i + '.json');
       if (!fs.existsSync(file)) continue;
       const data = read(file);

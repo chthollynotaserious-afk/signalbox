@@ -30,7 +30,8 @@ cp config/nodes.custom.example.json config/nodes.custom.json
 
 In each custom node definition:
 - Keep `"require_confirmed_flag": true` under `billing_guard`. Setting it to `false` or omitting it fails closed before `spawn`. On every live run, the caller must pass `--credits-off-confirmed` along with `--allow-node <name>` (or `--allow-custom`).
-- List every pay-per-use API key variable in `billing_guard.strip_env_keys` (for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`). `generic-cli.cjs` removes those keys case-insensitively from the child process environment before spawning so the CLI cannot silently fall back to metered API billing.
+- The child process environment is an allowlist: only OS basics (`PATH`, `HOME`, `TEMP`, locale variables, and similar) are passed through. Any other variable your CLI genuinely needs (for example its own config directory) must be listed in `pass_env_keys`.
+- List every pay-per-use API key variable in `billing_guard.strip_env_keys` (for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) as a second line of defense. `generic-cli.cjs` removes those keys case-insensitively from the child process environment before spawning, and `strip_env_keys` always wins over `pass_env_keys`, so the CLI cannot silently fall back to metered API billing.
 - Execution working directory is locked to a fresh Git detached worktree created under `~/.signalbox/worktrees` and removed once the dispatch completes. `generic-cli.cjs` verifies that `--workdir/.git` is a regular file (a Git worktree pointer) and refuses to execute directly in the main repository root.
 
 ### Step 3: Verify with offline mocks and pre-checks
@@ -124,4 +125,23 @@ Some desktop IDE CLIs route requests across multiple underlying models automatic
 | `slots` | No | Top-level cross-process lease cap (`1` or `2`, default `1`). |
 | `billing_guard.require_confirmed_flag` | Yes | Must be `true` (fail-closed). |
 | `billing_guard.strip_env_keys` | No | Environment variable names stripped case-insensitively from child `env`. |
+| `pass_env_keys` | No | Extra environment variable names passed to the child on top of the OS-basics allowlist (default none). `strip_env_keys` takes precedence. |
 | `extract_last_fence` | No | Boolean (default `false`). Extracts the last Markdown fenced code block from `stdout`. |
+
+---
+
+## 6. Tunable routing settings (`config/routing.json`)
+
+Defaults match the original behavior; every value is validated against safe bounds and fails closed when out of range.
+
+| Key | Default | Allowed |
+| --- | --- | --- |
+| `limits.codex` / `limits.claude` / `limits.agy` | `2` / `1` / `1` | `1–4` / `1–2` / `1–2` |
+| `nodes.claude.model`, `nodes.claude.effort` | `sonnet`, `medium` | a supported Claude model; `low`/`medium`/`high`/`default` |
+| `nodes.claude.allowed_subscription_types` | `["pro"]` | 1–8 plan names, e.g. `["pro","max"]` |
+| `nodes.claude.verified_version` | `2.1.336` | `X.Y.Z`; same `X.Y` series, patch ≥ given |
+| `nodes.agy.model`, `nodes.agy.effort` | `gemini-4-hydrogen-low`, `low` | an AGY catalog slug; `low`/`medium`/`high`/`default` |
+| `nodes.agy.useG1Credits` | `false` | must stay `false` (billing safety) |
+| `handoff_lease_ttl_ms` | `14400000` (4 h) | `60000`–`604800000` |
+
+Stale state is recovered automatically: a `.state-lock` or driver lease whose owning process is gone is reclaimed, and an abandoned controller handoff lease (no `--finish`) expires after `handoff_lease_ttl_ms`. Quarantined leases (a driver tree that could not be proven dead) are never reclaimed automatically. An expired handoff's worktree is left on disk because it may hold unreviewed work.

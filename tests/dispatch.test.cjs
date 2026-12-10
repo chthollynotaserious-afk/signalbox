@@ -243,7 +243,7 @@ test('malformed health, repeated route and higher concurrency fail closed', asyn
   const file = path.join(root, 'config', 'routing.json');
   const c = JSON.parse(fs.readFileSync(file, 'utf8'));
   fakeDriver(root, 'claude', claudeOK);
-  for (const changes of [{ limits: { ...c.limits, claude: 2 } }, { intents: { code_review: ['claude', 'claude', 'codex'] } }]) {
+  for (const changes of [{ limits: { ...c.limits, claude: 3 } }, { intents: { code_review: ['claude', 'claude', 'codex'] } }]) {
     fs.writeFileSync(file, JSON.stringify({ ...c, ...changes }));
     assert.equal((await run(root, flags)).code, 1);
   }
@@ -429,7 +429,7 @@ console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype:
     assert.equal((await run(root, ['--finish', unconfirmed.receipt.output.lease_token])).receipt.status, 'released');
 
     // Top-level concurrency cap still fails closed
-    fs.writeFileSync(file, JSON.stringify({ ...c, limits: { ...c.limits, claude: 2 } }));
+    fs.writeFileSync(file, JSON.stringify({ ...c, limits: { ...c.limits, claude: 3 } }));
     const overLimit = await run(root, flags);
     assert.equal(overLimit.code, 1);
     assert.equal(overLimit.receipt.exit_reason, 'unsafe_limits');
@@ -647,4 +647,166 @@ test('orchestrator_rate_limit returns quota_guard_tripped once hourly cap is rea
   const invalid = await run(root, flags);
   assert.equal(invalid.code, 1);
   assert.equal(invalid.receipt.exit_reason, 'invalid_rate_limit');
+});
+
+// ---------------------------------------------------------------------------
+// Robustness: env allowlist, stale lock/lease recovery, configurable settings
+// ---------------------------------------------------------------------------
+
+function deadPid() {
+  return spawnSync(process.execPath, ['-e', '']).pid;
+}
+
+function writeLease(root, name, data) {
+  const dir = path.join(root, 'state', 'leases');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, name + '.json'), JSON.stringify(data));
+}
+
+function traceRows(root) {
+  return fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim().split('\n').map(l => JSON.parse(l));
+}
+
+test('generic-cli child env is an allowlist: pass_env_keys opts in, strip_env_keys always wins', () => {
+  const { buildChildEnv, validateNodeConfig } = require(path.join(repoRoot, 'src', 'drivers', 'generic-cli.cjs'));
+  const base = { PATH: '/bin', Path: 'C:\\x', HOME: '/h', OPENAI_API_KEY: 'k1', MYTOOL_TOKEN: 't', RANDOM_VAR: 'r' };
+  assert.deepEqual(Object.keys(buildChildEnv(base)).sort(), ['HOME', 'PATH', 'Path']);
+  assert.deepEqual(Object.keys(buildChildEnv(base, [], ['mytool_token'])).sort(), ['HOME', 'MYTOOL_TOKEN', 'PATH', 'Path']);
+  assert.equal(buildChildEnv(base, ['MYTOOL_TOKEN'], ['MYTOOL_TOKEN']).MYTOOL_TOKEN, undefined);
+  const ok = { command: 'x', args_template: [], prompt_mode: 'stdin', billing_guard: { require_confirmed_flag: true } };
+  assert.deepEqual(validateNodeConfig(ok).pass_env_keys, []);
+  assert.throws(() => validateNodeConfig({ ...ok, pass_env_keys: ['bad key'] }), /pass_env_keys/);
+});
+
+test('stale state lock (dead owner, or ownerless and old) is reclaimed instead of blocking forever', async t => {
+  for (const kind of ['dead-owner', 'ownerless-old']) {
+    const root = fixture(t);
+    fakeDriver(root, 'claude', claudeOK);
+    const lock = path.join(root, 'state', '.state-lock');
+    fs.mkdirSync(lock);
+    if (kind === 'dead-owner') {
+      fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: deadPid(), at: Date.now(), token: 'x' }));
+    } else {
+      const old = new Date(Date.now() - 60000);
+      fs.utimesSync(lock, old, old);
+    }
+    const { receipt: r, code } = await run(root, flags);
+    assert.equal(code, 0, kind);
+    assert.equal(r.status, 'completed', kind);
+  }
+});
+
+test('live state lock is respected and reports state_lock_busy', async t => {
+  const root = fixture(t);
+  fakeDriver(root, 'claude', claudeOK);
+  const lock = path.join(root, 'state', '.state-lock');
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, at: Date.now(), token: 'live' }));
+  const { receipt: r, code } = await run(root, flags);
+  assert.equal(code, 1);
+  assert.equal(r.exit_reason, 'state_lock_busy');
+  assert.equal(fs.existsSync(path.join(lock, 'owner.json')), true);
+});
+
+test('driver lease of a dead dispatch is reclaimed; live and quarantined leases are not', async t => {
+  const stale = { node: 'claude', token: '00000000-0000-4000-8000-000000000000', task_id: 'old', started: new Date().toISOString() };
+
+  let root = fixture(t);
+  fakeDriver(root, 'claude', claudeOK);
+  fakeDriver(root, 'agy', agyOK);
+  writeLease(root, 'claude-0', { ...stale, pid: deadPid() });
+  let res = await run(root, flags);
+  assert.equal(res.receipt.node_used, 'claude');
+  assert.equal(res.receipt.fallback_triggered, false);
+  assert.ok(traceRows(root)[0].decisions[0].stale_lease_reclaimed);
+
+  root = fixture(t);
+  fakeDriver(root, 'claude', claudeOK);
+  fakeDriver(root, 'agy', agyOK);
+  writeLease(root, 'claude-0', { ...stale, pid: process.pid });
+  res = await run(root, flags);
+  assert.equal(res.receipt.node_used, 'agy');
+  assert.equal(traceRows(root)[0].decisions[0].reason, 'busy');
+
+  root = fixture(t);
+  fakeDriver(root, 'claude', claudeOK);
+  fakeDriver(root, 'agy', agyOK);
+  writeLease(root, 'claude-0', { ...stale, pid: deadPid(), quarantined: true });
+  res = await run(root, flags);
+  assert.equal(res.receipt.node_used, 'agy');
+  assert.equal(fs.existsSync(path.join(root, 'state', 'leases', 'claude-0.json')), true);
+});
+
+test('abandoned codex handoff leases expire by TTL while fresh ones keep their slot', async t => {
+  const handoff = at => ({
+    node: 'codex', token: '00000000-0000-4000-8000-000000000001', task_id: 'old', pid: deadPid(),
+    started: new Date(at).toISOString(), handoff: true, handoff_at: at, allowed_paths: ['sample.txt'],
+  });
+
+  let root = fixture(t);
+  for (const i of [0, 1]) writeLease(root, 'codex-' + i, handoff(Date.now() - 5 * 3600000));
+  let res = await run(root, []);
+  assert.equal(res.receipt.status, 'handoff_required');
+  assert.ok(traceRows(root)[0].decisions.at(-1).stale_lease_reclaimed);
+
+  root = fixture(t);
+  for (const i of [0, 1]) writeLease(root, 'codex-' + i, handoff(Date.now() - 1000));
+  res = await run(root, []);
+  assert.equal(res.receipt.status, 'unavailable');
+
+  root = fixture(t);
+  const file = path.join(root, 'config', 'routing.json');
+  const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+  c.handoff_lease_ttl_ms = 60000;
+  fs.writeFileSync(file, JSON.stringify(c));
+  for (const i of [0, 1]) writeLease(root, 'codex-' + i, handoff(Date.now() - 120000));
+  assert.equal((await run(root, [])).receipt.status, 'handoff_required');
+  fs.writeFileSync(file, JSON.stringify({ ...c, handoff_lease_ttl_ms: 10 }));
+  assert.equal((await run(root, [])).receipt.exit_reason, 'invalid_handoff_ttl');
+});
+
+test('config() values are user-configurable within safe bounds', async t => {
+  const argsCapture = `
+const args = process.argv.slice(2);
+fs.writeFileSync(path.join(__dirname, '..', '..', 'args.json'), JSON.stringify(args));
+console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype: 'success', is_error: false, result: 'CFG_OK' } }));`;
+  const root = fixture(t);
+  const file = path.join(root, 'config', 'routing.json');
+  const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const withChanges = fn => {
+    const copy = JSON.parse(JSON.stringify(c));
+    fn(copy);
+    fs.writeFileSync(file, JSON.stringify(copy));
+  };
+
+  fakeDriver(root, 'claude', argsCapture);
+  withChanges(x => {
+    x.nodes.claude = { model: 'opus', effort: 'high', allowed_subscription_types: ['pro', 'max'], verified_version: '2.2.0' };
+    x.limits.claude = 2;
+    x.limits.codex = 3;
+  });
+  const ok = await run(root, flags);
+  assert.equal(ok.receipt.output, 'CFG_OK');
+  const args = JSON.parse(fs.readFileSync(path.join(root, 'args.json'), 'utf8'));
+  assert.equal(args[args.indexOf('--model') + 1], 'opus');
+  assert.equal(args[args.indexOf('--effort') + 1], 'high');
+  assert.equal(args[args.indexOf('--allowed-subscription-types') + 1], 'pro,max');
+  assert.equal(args[args.indexOf('--verified-version') + 1], '2.2.0');
+
+  const bad = [
+    [x => { x.nodes.claude.model = 'not a model'; }, 'unsafe_driver_settings'],
+    [x => { x.nodes.claude.effort = 'ultra'; }, 'unsafe_driver_settings'],
+    [x => { x.nodes.claude.allowed_subscription_types = []; }, 'unsafe_driver_settings'],
+    [x => { x.nodes.claude.verified_version = '2.x'; }, 'unsafe_driver_settings'],
+    [x => { x.nodes.agy.useG1Credits = true; }, 'unsafe_driver_settings'],
+    [x => { x.nodes.agy.model = 'bad model!'; }, 'unsafe_driver_settings'],
+    [x => { x.limits.codex = 5; }, 'unsafe_limits'],
+    [x => { x.limits.agy = 0; }, 'unsafe_limits'],
+  ];
+  for (const [mutate, reason] of bad) {
+    withChanges(mutate);
+    const res = await run(root, flags);
+    assert.equal(res.code, 1);
+    assert.equal(res.receipt.exit_reason, reason);
+  }
 });
