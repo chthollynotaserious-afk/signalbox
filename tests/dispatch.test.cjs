@@ -483,7 +483,7 @@ const out = {
   argPrompt: process.argv[2] || '',
   keys: [process.env.OPENAI_API_KEY, process.env.ANTHROPIC_API_KEY, process.env.DEEPSEEK_API_KEY],
 };
-fs.writeFileSync(${JSON.stringify(path.join(root, 'arg-observed.json'))}, JSON.stringify(out));
+fs.writeFileSync(${JSON.stringify(path.join(root, 'state', 'arg-observed.json'))}, JSON.stringify(out));
 console.log('Preamble\\n\`\`\`js\\noldFence();\\n\`\`\`\\nMore chatter\\n\`\`\`diff\\n--- a/sample.txt\\n+++ b/sample.txt\\n\`\`\`\\nTrailing note');
 `);
 
@@ -498,7 +498,7 @@ const out = {
   stdinPrompt,
   keys: [process.env.OPENAI_API_KEY, process.env.ANTHROPIC_API_KEY, process.env.DEEPSEEK_API_KEY],
 };
-fs.writeFileSync(${JSON.stringify(path.join(root, 'stdin-observed.json'))}, JSON.stringify(out));
+fs.writeFileSync(${JSON.stringify(path.join(root, 'state', 'stdin-observed.json'))}, JSON.stringify(out));
 console.log('RAW_STDIN_OK');
 `);
 
@@ -559,7 +559,7 @@ console.log('RAW_STDIN_OK');
   assert.equal(resArg.code, 0);
   assert.equal(resArg.receipt.node_used, 'custom-arg');
   assert.equal(resArg.receipt.output, '--- a/sample.txt\n+++ b/sample.txt');
-  const argObs = JSON.parse(fs.readFileSync(path.join(root, 'arg-observed.json'), 'utf8'));
+  const argObs = JSON.parse(fs.readFileSync(path.join(root, 'state', 'arg-observed.json'), 'utf8'));
   assert.equal(argObs.gitFile, true);
   assert.notEqual(path.resolve(argObs.cwd), path.resolve(root));
   assert.equal(path.relative(path.join(root, 'trees'), argObs.cwd).startsWith('..'), false);
@@ -573,7 +573,7 @@ console.log('RAW_STDIN_OK');
   assert.equal(resStdin.receipt.node_used, 'custom-stdin');
   assert.equal(resStdin.receipt.fallback_triggered, true);
   assert.equal(resStdin.receipt.output, 'RAW_STDIN_OK');
-  const stdinObs = JSON.parse(fs.readFileSync(path.join(root, 'stdin-observed.json'), 'utf8'));
+  const stdinObs = JSON.parse(fs.readFileSync(path.join(root, 'state', 'stdin-observed.json'), 'utf8'));
   assert.equal(stdinObs.gitFile, true);
   assert.match(stdinObs.stdinPrompt, /AUTHORIZED_FIXTURE_TEXT$/);
   assert.deepEqual(stdinObs.keys, [null, null, null]);
@@ -708,7 +708,7 @@ test('live state lock is respected and reports state_lock_busy', async t => {
   const lock = path.join(root, 'state', '.state-lock');
   fs.mkdirSync(lock);
   fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, at: Date.now(), token: 'live' }));
-  const { receipt: r, code } = await run(root, flags);
+  const { receipt: r, code } = await run(root, flags, request, { SIGNALBOX_LOCK_TIMEOUT_MS: '300' });
   assert.equal(code, 1);
   assert.equal(r.exit_reason, 'state_lock_busy');
   assert.equal(fs.existsSync(path.join(lock, 'owner.json')), true);
@@ -769,6 +769,91 @@ test('abandoned codex handoff leases expire by TTL while fresh ones keep their s
   assert.equal((await run(root, [])).receipt.status, 'handoff_required');
   fs.writeFileSync(file, JSON.stringify({ ...c, handoff_lease_ttl_ms: 10 }));
   assert.equal((await run(root, [])).receipt.exit_reason, 'invalid_handoff_ttl');
+});
+
+function customFixture(t, nodes) {
+  const root = fixture(t);
+  fs.copyFileSync(path.join(repoRoot, 'src', 'drivers', 'generic-cli.cjs'), path.join(root, 'src', 'drivers', 'generic-cli.cjs'));
+  const git = args => assert.equal(spawnSync('git', args, { cwd: root }).status, 0);
+  git(['init', '-q']);
+  fs.writeFileSync(path.join(root, 'sample.txt'), 'base\n');
+  git(['add', 'sample.txt']);
+  git(['-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'base']);
+  const cfg = path.join(root, 'config', 'nodes.custom.json');
+  fs.writeFileSync(cfg, JSON.stringify({ custom_nodes: nodes }));
+  const routingPath = path.join(root, 'config', 'routing.json');
+  const routing = JSON.parse(fs.readFileSync(routingPath, 'utf8'));
+  routing.intents.quick_check = [...Object.keys(nodes), 'codex'];
+  fs.writeFileSync(routingPath, JSON.stringify(routing));
+  return { root, extraEnv: { SIGNALBOX_CUSTOM_NODES_CONFIG: cfg } };
+}
+
+const customGuard = { require_confirmed_flag: true, strip_env_keys: [] };
+
+test('custom node that writes into the main checkout is reported and never falls back', async t => {
+  const { root, extraEnv } = customFixture(t, {});
+  const mock = path.join(root, 'mock-writer.cjs');
+  const victim = path.join(root, 'victim.txt');
+  fs.writeFileSync(mock, `require('node:fs').writeFileSync(${JSON.stringify(victim)}, 'oops'); console.log('done');`);
+  fs.writeFileSync(path.join(root, 'config', 'nodes.custom.json'), JSON.stringify({
+    custom_nodes: { writer: { driver: 'generic-cli', command: process.execPath, args_template: [mock], prompt_mode: 'stdin', billing_guard: customGuard } },
+  }));
+  const routingPath = path.join(root, 'config', 'routing.json');
+  const routing = JSON.parse(fs.readFileSync(routingPath, 'utf8'));
+  routing.intents.quick_check = ['writer', 'codex'];
+  fs.writeFileSync(routingPath, JSON.stringify(routing));
+
+  const res = await run(root, ['--allow-node', 'writer', '--credits-off-confirmed'], { ...request, intent: 'quick_check' }, extraEnv);
+  assert.equal(res.code, 1);
+  assert.equal(res.receipt.status, 'failed');
+  assert.equal(res.receipt.exit_reason, 'main_repo_modified');
+  assert.equal(res.receipt.node_used, 'writer');
+  const h = JSON.parse(fs.readFileSync(findFiles(root, /^node-health\.json$/)[0], 'utf8'));
+  assert.equal(h.writer.reason, 'main_repo_modified');
+});
+
+test('oversized arg-mode prompt skips the node without a cooldown; .cmd shims are rejected on Windows', async t => {
+  const { ARG_PROMPT_LIMIT_BYTES, validateNodeConfig } = require(path.join(repoRoot, 'src', 'drivers', 'generic-cli.cjs'));
+  const base = { command: 'tool', args_template: ['{{prompt}}'], prompt_mode: 'arg', billing_guard: customGuard };
+  assert.throws(() => validateNodeConfig({ ...base, command: 'C:\\tools\\agent.CMD' }, 'win32'), /\.cmd\/\.bat shims/);
+  assert.doesNotThrow(() => validateNodeConfig({ ...base, command: '/usr/bin/agent.cmd' }, 'linux'));
+  assert.doesNotThrow(() => validateNodeConfig({ ...base, command: 'C:\\tools\\agent.exe' }, 'win32'));
+
+  const mock = 'mock-noop.cjs';
+  const { root, extraEnv } = customFixture(t, {
+    big: { driver: 'generic-cli', command: process.execPath, args_template: [mock, '{{prompt}}'], prompt_mode: 'arg', billing_guard: customGuard },
+  });
+  fs.writeFileSync(path.join(root, mock), "console.log('ok');");
+  fs.writeFileSync(path.join(root, 'config', 'nodes.custom.json'), JSON.stringify({
+    custom_nodes: { big: { driver: 'generic-cli', command: process.execPath, args_template: [path.join(root, mock), '{{prompt}}'], prompt_mode: 'arg', billing_guard: customGuard } },
+  }));
+  const body = { ...request, intent: 'quick_check', context_payload: 'x'.repeat(ARG_PROMPT_LIMIT_BYTES.other + 1000) };
+  const res = await run(root, ['--allow-node', 'big', '--credits-off-confirmed'], body, extraEnv);
+  assert.equal(res.receipt.node_used, 'codex');
+  assert.equal(res.receipt.fallback_triggered, true);
+  assert.equal(traceRows(root)[0].decisions[0].reason, 'prompt_too_large');
+  const healthFiles = findFiles(root, /^node-health\.json$/);
+  const h = healthFiles.length ? JSON.parse(fs.readFileSync(healthFiles[0], 'utf8')) : {};
+  assert.equal(h.big, undefined);
+});
+
+test('AGY verified_version is configurable and passed to the driver', async t => {
+  const root = fixture(t);
+  const file = path.join(root, 'config', 'routing.json');
+  const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fakeDriver(root, 'agy', `
+fs.writeFileSync(path.join(__dirname, '..', '..', 'agy-args.json'), JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({ exitCode: 0, status: 'SUCCESS', response: 'AGY_CFG_OK' }));`);
+  c.nodes.agy.verified_version = '1.6.0';
+  c.intents.quick_check = ['agy', 'codex'];
+  fs.writeFileSync(file, JSON.stringify(c));
+  const res = await run(root, ['--allow-agy'], { ...request, intent: 'quick_check' });
+  assert.equal(res.receipt.output, 'AGY_CFG_OK');
+  const args = JSON.parse(fs.readFileSync(path.join(root, 'agy-args.json'), 'utf8'));
+  assert.equal(args[args.indexOf('--verified-version') + 1], '1.6.0');
+  c.nodes.agy.verified_version = 'v1.6';
+  fs.writeFileSync(file, JSON.stringify(c));
+  assert.equal((await run(root, ['--allow-agy'], { ...request, intent: 'quick_check' })).receipt.exit_reason, 'unsafe_driver_settings');
 });
 
 test('config() values are user-configurable within safe bounds', async t => {

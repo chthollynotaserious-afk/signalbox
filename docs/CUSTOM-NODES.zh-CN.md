@@ -8,7 +8,7 @@
 
 > **计费未验证（Billing unverified）。** 与第一方驱动不同，`generic-cli` 无法证明自定义 CLI 只会扣订阅额度。它不检查登录状态、套餐或网关配置；`--credits-off-confirmed` 只是你自己的声明，由 `signalbox` 原样传递，并不是对支付状态的独立核验。子进程仍会继承你的用户目录（`HOME`/`USERPROFILE`），本机保存的凭据依然可达。在你亲自确认其计费行为之前，请把每个自定义节点都视为未验证；要获得真正的验证，需要为该供应商编写专用驱动。
 >
-> **worktree 隔离不是沙箱。** detached worktree 只是固定了子进程的工作目录。有文件工具的 CLI 仍然可以用绝对路径访问主仓库或你有权写入的任何路径。因此自定义节点在路由层面是只读的（`require_write: true` 永远不会派给它们），其输出也不受 `allowed_paths` 约束。
+> **worktree 隔离不是沙箱。** detached worktree 只是固定了子进程的工作目录。有文件工具的 CLI 仍然可以用绝对路径访问主仓库或你有权写入的任何路径。因此自定义节点在路由层面是只读的（`require_write: true` 永远不会派给它们），其输出也不受 `allowed_paths` 约束。作为事后检测（不是预防）手段，`signalbox` 会在每次自定义节点运行前后对主仓库做指纹比对；一旦主仓库中有任何已跟踪或未跟踪文件发生变化，本次运行就以 `main_repo_modified` 失败，该节点进入冷却，并且**不会**回退到其他节点。节点运行期间你自己在主仓库里做的修改也会触发这条检测。
 
 ---
 
@@ -24,6 +24,10 @@
 4. 退出码是否确定：成功为 `0`，失败为非零。
 
 `src/drivers/generic-cli.cjs` 以 `shell: false` 运行（不做 shell 插值），只要 `command` 或 `args_template` 的任何一项包含 `_UNVERIFIED_`，就拒绝 spawn。
+
+`shell: false` 带来两个实际限制：
+- **Windows 上无法启动 `.cmd`/`.bat` 垫片。** 请把 `command` 指向底层的 `.exe`，或者用 `node` 并把脚本路径放在 `args_template` 第一项。这类配置会以 `invalid_node_config` 失败。
+- **`prompt_mode: "arg"` 有大小预算**（Windows 约 20 KB，其他平台约 100 KB）。超过时该节点以 `prompt_too_large` 被跳过，且不会进入冷却；大提示词请用 `prompt_mode: "stdin"`。
 
 ### 第 2 步：配置计费隔离（`billing_guard` 与 `strip_env_keys`）
 把模板复制为你本地的、被 gitignore 的文件（或用 `SIGNALBOX_CUSTOM_NODES_CONFIG` 指向你的副本）：
@@ -145,11 +149,14 @@ $request | node .\src\dispatch.cjs --json-stdin --allow-node workbuddy --credits
 | `nodes.claude.allowed_subscription_types` | `["pro"]` | 1 到 8 个套餐名，例如 `["pro","max"]` |
 | `nodes.claude.verified_version` | `2.1.336` | `X.Y.Z`；要求同一 `X.Y` 系列，补丁号不低于给定值 |
 | `nodes.agy.model`、`nodes.agy.effort` | `gemini-4-hydrogen-low`、`low` | AGY 目录中的模型 slug；`low`/`medium`/`high`/`default` |
+| `nodes.agy.verified_version` | `1.5.27` | `X.Y.Z`；要求同一 `X.Y` 系列，补丁号不低于给定值 |
 | `nodes.agy.useG1Credits` | `false` | 必须保持 `false`（计费安全） |
 | `nodes.claude.unknown_quota` | `allow` | `allow` 或 `block`。无法读取 Claude 用量面板时，`allow` 继续执行（只有明确为 0% 才停止），`block` 以 `QUOTA_UNKNOWN` 拒绝。未配置 usage helper 时额度永远未知，此时 `block` 会让 Claude 完全不可用。 |
 | `orchestrator_rate_limit.enabled` | 示例配置中为 `true` | `true`/`false`；示例配置现已默认启用（每小时 30 次派发）。 |
 | `handoff_lease_ttl_ms` | `14400000`（4 小时） | `60000` 到 `604800000` |
 
 `subagent_policy` 是尽力而为（best-effort）的提示词约束：`signalbox` 只是把上限写在任务正文前面，既无法观察、也无法强制 CLI 实际启动了多少子代理。因此 trace 里记录的是 `subagent_guard: "hint:N"`（或 `"bypassed"`），而不是经过验证的数量。
+
+环境变量 `SIGNALBOX_LOCK_TIMEOUT_MS`（默认 `5000`）决定一个进程等待 `.state-lock` 多久后返回 `state_lock_busy`。
 
 陈旧状态会自动恢复：持有者进程已不存在的 `.state-lock` 或驱动租约会被回收；被遗弃的控制器交接租约（没有调用 `--finish`）在 `handoff_lease_ttl_ms` 之后过期。被隔离（quarantine）的租约（无法确认驱动进程树已终止）永远不会被自动回收。过期交接对应的 worktree 会保留在磁盘上，因为其中可能有尚未审阅的工作。

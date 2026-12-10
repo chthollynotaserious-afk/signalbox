@@ -8,7 +8,11 @@ function hasUnverifiedPlaceholder(value) {
   return typeof value === 'string' && value.includes('_UNVERIFIED_');
 }
 
-function validateNodeConfig(cfg) {
+// Per-argument prompt budget for prompt_mode "arg": Windows caps the whole command
+// line near 32 KiB; Linux caps a single argument at 128 KiB.
+const ARG_PROMPT_LIMIT_BYTES = { win32: 20000, other: 100000 };
+
+function validateNodeConfig(cfg, platform = process.platform) {
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) {
     throw new Error('Invalid generic-cli node configuration.');
   }
@@ -20,6 +24,9 @@ function validateNodeConfig(cfg) {
   }
   if (hasUnverifiedPlaceholder(cfg.command)) {
     throw new Error(`Unverified placeholder detected in command: ${cfg.command}`);
+  }
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(cfg.command.trim())) {
+    throw new Error('On Windows, command must be the underlying .exe (or "node" with the script as first argument): .cmd/.bat shims cannot be spawned without a shell.');
   }
   if (!Array.isArray(cfg.args_template) || !cfg.args_template.every(a => typeof a === 'string')) {
     throw new Error('Custom node args_template must be an array of strings.');
@@ -156,6 +163,12 @@ function runGenericNode(rawConfig, options) {
     throw new Error('Provide the authorized prompt on UTF-8 stdin.');
   }
 
+  if (cfg.prompt_mode === 'arg') {
+    const limit = process.platform === 'win32' ? ARG_PROMPT_LIMIT_BYTES.win32 : ARG_PROMPT_LIMIT_BYTES.other;
+    if (Buffer.byteLength(trimmedPrompt) > limit) {
+      throw new Error(`prompt too large for prompt_mode "arg" (${Buffer.byteLength(trimmedPrompt)} > ${limit} bytes); use prompt_mode "stdin".`);
+    }
+  }
   const finalArgs = cfg.prompt_mode === 'arg'
     ? cfg.args_template.map(arg => arg.replace(/\{\{prompt\}\}/g, () => trimmedPrompt))
     : [...cfg.args_template];
@@ -231,6 +244,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  ARG_PROMPT_LIMIT_BYTES,
   hasUnverifiedPlaceholder,
   validateNodeConfig,
   buildChildEnv,

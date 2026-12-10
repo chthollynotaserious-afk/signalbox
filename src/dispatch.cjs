@@ -91,7 +91,9 @@ function reclaimStaleLock(lock) {
 async function locked(fn) {
   fs.mkdirSync(state, { recursive: true });
   const lock = path.join(state, '.state-lock');
-  const until = Date.now() + 5000;
+  const waitMs = Number.isSafeInteger(Number(process.env.SIGNALBOX_LOCK_TIMEOUT_MS)) && Number(process.env.SIGNALBOX_LOCK_TIMEOUT_MS) > 0
+    ? Number(process.env.SIGNALBOX_LOCK_TIMEOUT_MS) : 5000;
+  const until = Date.now() + waitMs;
   for (;;) {
     try { fs.mkdirSync(lock); break; }
     catch (e) {
@@ -217,6 +219,7 @@ function validateNodeSettings(nodes) {
   check(
     typeof agy.model === 'string' && AGY_MODEL_PATTERN.test(agy.model) &&
     MODEL_EFFORTS.includes(agy.effort) &&
+    (agy.verified_version === undefined || (typeof agy.verified_version === 'string' && VERSION_PATTERN.test(agy.verified_version))) &&
     agy.useG1Credits === false, // never configurable: billing safety
     'unsafe_driver_settings'
   );
@@ -361,6 +364,25 @@ function git(cwd, args) {
   return r.stdout.trimEnd();
 }
 
+// Cheap fingerprint of the main checkout (HEAD + size/mtime of every modified or
+// untracked file), used to detect writes made outside the detached worktree.
+function mainRepoFingerprint() {
+  const repo = git(process.cwd(), ['rev-parse', '--show-toplevel']);
+  const hash = require('node:crypto').createHash('sha256');
+  hash.update(git(repo, ['rev-parse', 'HEAD']) + '\n');
+  const files = git(repo, ['ls-files', '-m', '-o', '--exclude-standard', '-z']).split('\0').filter(Boolean).sort();
+  const own = [state, treeRoot].map(p => path.resolve(p) + path.sep);
+  for (const file of files.slice(0, 20000)) {
+    const abs = path.resolve(repo, file);
+    if (own.some(prefix => (abs + path.sep).startsWith(prefix))) continue; // signalbox's own state/worktrees
+    try {
+      const s = fs.statSync(abs);
+      hash.update(file + '\0' + s.size + '\0' + s.mtimeMs + '\n');
+    } catch { hash.update(file + '\0gone\n'); }
+  }
+  return hash.digest('hex');
+}
+
 function allocateTree(root = treeRoot) {
   const repo = git(process.cwd(), ['rev-parse', '--show-toplevel']);
   const base = git(repo, ['rev-parse', '--verify', 'HEAD']);
@@ -415,6 +437,7 @@ function driver(node, c, input, probe, timeout, workdir = null) {
     args.push('--dispatch-timeout-ms', String(timeout));
     override = c.nodes.agy.manual_quota_override_until;
     if (!isClaude && Date.parse(override) > Date.now()) args.push('--manual-quota-override-until', override);
+    if (!isClaude && c.nodes.agy.verified_version) args.push('--verified-version', c.nodes.agy.verified_version);
     if (probe) args.push('--check');
     else if (isClaude) args.push('--credits-off-confirmed');
     if (isClaude) {
@@ -509,7 +532,11 @@ function driver(node, c, input, probe, timeout, workdir = null) {
         if (ok && typeof output === 'string' && output.trim()) return resolve({ code, output, override: r.manualQuotaOverrideUntil });
       }
       const diagnostic = [stderr, r?.status, r?.stdoutJson?.result, r?.spawnError?.code].join(' ');
-      const reason = /unverified placeholder/i.test(diagnostic)
+      const reason = /prompt too large/i.test(diagnostic)
+        ? 'prompt_too_large'
+        : /\.cmd\/\.bat shims/i.test(diagnostic)
+          ? 'invalid_node_config'
+          : /unverified placeholder/i.test(diagnostic)
         ? 'unverified_node_config'
         : /billing_guard|credits-off-confirmed/i.test(diagnostic)
           ? 'billing_unconfirmed'
@@ -576,10 +603,13 @@ async function route(t, c, opts, decisions) {
     const payload = opts.check ? '' : applySubagentPolicy(t.context_payload, c.subagent_policy);
     const timeoutMs = Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity);
     let customTree = null;
+    let mainBefore = null;
     if (isCustom && !opts.check) {
       try {
         customTree = allocateTree();
+        mainBefore = mainRepoFingerprint();
       } catch {
+        if (customTree) removeTree(customTree.worktree);
         await locked(() => release(lease));
         step.reason = 'worktree_unavailable';
         continue;
@@ -591,12 +621,16 @@ async function route(t, c, opts, decisions) {
     } finally {
       if (customTree) removeTree(customTree.worktree);
     }
+    // Detective control: a custom CLI is not sandboxed, so notice if it touched the main checkout.
+    if (customTree && mainBefore !== null && mainRepoFingerprint() !== mainBefore) {
+      result = { code: result.code, reason: 'main_repo_modified', quarantine: Boolean(result.quarantine) };
+    }
     step.exit_code = result.code;
     if (result.override) step.manual_quota_override_until = result.override;
     if (result.reclaimed) step.tree_terminated = true;
     step.reason = result.reason || (opts.check ? 'preflight_passed' : 'completed');
     await locked(() => {
-      if (result.reason && !(result.reason === 'timeout' && result.reclaimed)) {
+      if (result.reason && result.reason !== 'prompt_too_large' && !(result.reason === 'timeout' && result.reclaimed)) {
         const h = health(c);
         h[node] = { failed_at: new Date().toISOString(), until: Date.now() + c.cooldown_ms, reason: result.reason };
         atomic(path.join(state, 'node-health.json'), h);
@@ -604,6 +638,8 @@ async function route(t, c, opts, decisions) {
       if (result.quarantine) atomic(lease.file, { ...lease.data, quarantined: true });
       else release(lease);
     });
+    // Never fall back to another node after one may have modified the main checkout.
+    if (result.reason === 'main_repo_modified') return receipt('failed', node, i > 0, 'main_repo_modified');
     if (!result.reason) return receipt(opts.check ? 'checked' : 'completed', node, i > 0, opts.check ? 'preflight_passed' : 'completed', result.output);
   }
   return receipt('unavailable', null, decisions.length > 1, 'chain_exhausted');
