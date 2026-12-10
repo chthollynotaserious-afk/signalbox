@@ -1,5 +1,7 @@
 # Custom CLI Nodes and Controller Integration
 
+**English** | [简体中文](CUSTOM-NODES.zh-CN.md)
+
 `signalbox` ships with verified first-party drivers for Claude Code (`src/drivers/claude-cli.cjs`) and AGY (`src/drivers/agy-cli.cjs`). For other local subscription CLIs—such as bundled IDE command-line tools—`signalbox` provides a declarative, fail-closed adapter (`src/drivers/generic-cli.cjs`) configured in `config/nodes.custom.json`.
 
 No unverified third-party command flags are hardcoded in this repository. Templates in `config/nodes.custom.example.json` (`workbuddy`, `zcode`) carry explicit `_UNVERIFIED_` placeholders that block execution before `spawn` until you verify them locally.
