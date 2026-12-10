@@ -123,7 +123,8 @@ function validateSubagentPolicy(raw) {
 }
 
 function subagentGuardLabel(policy) {
-  return policy.mode === 'unbounded' ? 'bypassed' : 'capped:' + policy.max_per_session;
+  // The cap is a prompt hint, not a runtime-enforced limit, so the trace says so.
+  return policy.mode === 'unbounded' ? 'bypassed' : 'hint:' + policy.max_per_session;
 }
 
 function applySubagentPolicy(payload, policy) {
@@ -200,8 +201,10 @@ function validateNodeSettings(nodes) {
   claude.model = claude.model ?? 'sonnet';
   claude.effort = claude.effort ?? 'medium';
   claude.allowed_subscription_types = claude.allowed_subscription_types ?? ['pro'];
+  claude.unknown_quota = claude.unknown_quota ?? 'allow';
   const subs = claude.allowed_subscription_types;
   check(
+    ['allow', 'block'].includes(claude.unknown_quota) &&
     typeof claude.model === 'string' && CLAUDE_MODEL_PATTERN.test(claude.model) &&
     MODEL_EFFORTS.includes(claude.effort) &&
     Array.isArray(subs) && subs.length >= 1 && subs.length <= 8 &&
@@ -416,6 +419,7 @@ function driver(node, c, input, probe, timeout, workdir = null) {
     else if (isClaude) args.push('--credits-off-confirmed');
     if (isClaude) {
       args.push('--allowed-subscription-types', c.nodes.claude.allowed_subscription_types.join(','));
+      args.push('--unknown-quota', c.nodes.claude.unknown_quota);
       if (c.nodes.claude.verified_version) args.push('--verified-version', c.nodes.claude.verified_version);
     }
   }

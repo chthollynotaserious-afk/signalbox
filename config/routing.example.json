@@ -10,7 +10,7 @@
     "allow_unbounded": false
   },
   "orchestrator_rate_limit": {
-    "enabled": false,
+    "enabled": true,
     "max_dispatches_per_hour": 30
   },
   "timeout_ms": {
@@ -23,7 +23,8 @@
   "nodes": {
     "claude": {
       "model": "sonnet",
-      "effort": "medium"
+      "effort": "medium",
+      "unknown_quota": "allow"
     },
     "agy": {
       "model": "gemini-4-hydrogen-low",

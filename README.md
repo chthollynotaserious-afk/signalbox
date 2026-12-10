@@ -33,7 +33,9 @@ Top-level slots pair with `subagent_policy` in `config/routing.json` to form thr
 2. **Controlled subagent mode (`2 + 1(+1) + 1(+1)`, default)**: each external node keeps one top-level session slot and may spawn at most one internal subagent (`subagent_policy: { "mode": "capped", "max_per_session": 1, "allow_unbounded": false }`).
 3. **Custom unbounded / burn mode (`unbounded`)**: explicitly lifts the internal subagent cap hint for high-headroom subscription burn (`"mode": "unbounded"`, `"allow_unbounded": true`), recording `"subagent_guard": "bypassed"` in the trace log. Setting `"mode": "unbounded"` without `"allow_unbounded": true` fails closed (`unsafe_subagent_policy`). Top-level slot locks (`The Tablet`), fail-closed billing locks (`Deadman's Handle`), and process-tree cleanup (`Red Aspect`) remain mandatory in every mode.
 
-For automated controller loops, enabling `orchestrator_rate_limit` in `config/routing.json` caps live dispatches per sliding 60-minute window via `~/.signalbox/state/orchestrator-rate.json`, returning `status: "quota_guard_tripped"` before spawning if the hourly limit is reached.
+For automated controller loops, `orchestrator_rate_limit` in `config/routing.json` (enabled in the example config; 30 per hour) caps live dispatches per sliding 60-minute window via `~/.signalbox/state/orchestrator-rate.json`, returning `status: "quota_guard_tripped"` before spawning if the hourly limit is reached.
+
+**Known limits.** `subagent_policy` is a best-effort prompt hint, not a runtime-enforced cap (the trace records `subagent_guard: "hint:N"`). Custom `generic-cli` nodes are billing-unverified, and their detached worktree is Git isolation, not an OS sandbox; see the [Custom Nodes Guide](docs/CUSTOM-NODES.md). If the Claude usage panel cannot be read, the quota is treated as unknown and the run proceeds unless `nodes.claude.unknown_quota` is set to `block`.
 
 ### Deadman's Handle — fail-closed billing guardrails
 A deadman's handle cuts power the instant deliberate operator confirmation is absent. Whenever first-party subscription routing cannot be proved, `signalbox` refuses to spawn:

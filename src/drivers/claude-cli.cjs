@@ -238,8 +238,10 @@ function main() {
       effort: { type: 'string', default: 'medium' },
       'allowed-subscription-types': { type: 'string', default: 'pro' },
       'verified-version': { type: 'string', default: defaultVerifiedVersion },
+      'unknown-quota': { type: 'string', default: 'allow' },
     },
   });
+  if (!['allow', 'block'].includes(values['unknown-quota'])) throw new Error('Invalid --unknown-quota (allow or block).');
   const { check: checkOnly, model, effort } = values;
   const allowedSubscriptions = values['allowed-subscription-types'].split(',').map(s => s.trim());
   if (!allowedSubscriptions.length || !allowedSubscriptions.every(s => /^[a-z0-9_-]{1,32}$/.test(s))) {
@@ -290,6 +292,11 @@ function main() {
     const usageCheck = readQuota(cwd);
     if (values.quota) {
       process.stdout.write(JSON.stringify({ ...auth, cliVersion, ...usageCheck }) + '\n');
+      return;
+    }
+    if (values['unknown-quota'] === 'block' && (usageCheck.status === 'UNKNOWN' || usageCheck.quota.some(window => !Number.isFinite(window.fraction)))) {
+      process.stdout.write(JSON.stringify({ exitCode: 1, status: 'QUOTA_UNKNOWN', cliVersion, usageCheck }) + '\n');
+      process.exitCode = 1;
       return;
     }
     if (usageCheck.quota.some(window => window.fraction === 0)) {

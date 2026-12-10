@@ -366,7 +366,7 @@ console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype:
     assert.match(captured, /Spawn at most 1 internal subagent/);
     assert.ok(captured.endsWith('AUTHORIZED_FIXTURE_TEXT'));
     const row = JSON.parse(fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim());
-    assert.equal(row.subagent_guard, 'capped:1');
+    assert.equal(row.subagent_guard, 'hint:1');
   }
 
   // 2. Capped zero-subagent mode (max_per_session: 0)
@@ -383,7 +383,7 @@ console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype:
     assert.match(captured, /mode=capped, max_per_session=0/);
     assert.match(captured, /Do not spawn internal subagents/);
     const row = JSON.parse(fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim());
-    assert.equal(row.subagent_guard, 'capped:0');
+    assert.equal(row.subagent_guard, 'hint:0');
   }
 
   // 3. Fail-closed when mode is unbounded without allow_unbounded: true, or invalid mode
@@ -581,6 +581,12 @@ console.log('RAW_STDIN_OK');
 
   const traceRows = fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim().split('\n').map(l => JSON.parse(l));
   assert.equal(traceRows[1].decisions[0].reason, 'unverified_node_config');
+});
+
+test('shipped example config enables the orchestrator rate limit by default', () => {
+  const example = JSON.parse(fs.readFileSync(path.join(repoRoot, 'config', 'routing.example.json'), 'utf8'));
+  assert.equal(example.orchestrator_rate_limit.enabled, true);
+  assert.equal(example.nodes.claude.unknown_quota, 'allow');
 });
 
 test('--json-stdin entry point outputs single-line structured JSON receipt', async t => {
@@ -781,7 +787,7 @@ console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype:
 
   fakeDriver(root, 'claude', argsCapture);
   withChanges(x => {
-    x.nodes.claude = { model: 'opus', effort: 'high', allowed_subscription_types: ['pro', 'max'], verified_version: '2.2.0' };
+    x.nodes.claude = { model: 'opus', effort: 'high', allowed_subscription_types: ['pro', 'max'], verified_version: '2.2.0', unknown_quota: 'block' };
     x.limits.claude = 2;
     x.limits.codex = 3;
   });
@@ -792,12 +798,14 @@ console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype:
   assert.equal(args[args.indexOf('--effort') + 1], 'high');
   assert.equal(args[args.indexOf('--allowed-subscription-types') + 1], 'pro,max');
   assert.equal(args[args.indexOf('--verified-version') + 1], '2.2.0');
+  assert.equal(args[args.indexOf('--unknown-quota') + 1], 'block');
 
   const bad = [
     [x => { x.nodes.claude.model = 'not a model'; }, 'unsafe_driver_settings'],
     [x => { x.nodes.claude.effort = 'ultra'; }, 'unsafe_driver_settings'],
     [x => { x.nodes.claude.allowed_subscription_types = []; }, 'unsafe_driver_settings'],
     [x => { x.nodes.claude.verified_version = '2.x'; }, 'unsafe_driver_settings'],
+    [x => { x.nodes.claude.unknown_quota = 'maybe'; }, 'unsafe_driver_settings'],
     [x => { x.nodes.agy.useG1Credits = true; }, 'unsafe_driver_settings'],
     [x => { x.nodes.agy.model = 'bad model!'; }, 'unsafe_driver_settings'],
     [x => { x.limits.codex = 5; }, 'unsafe_limits'],

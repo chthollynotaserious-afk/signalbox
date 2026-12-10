@@ -6,6 +6,10 @@
 
 No unverified third-party command flags are hardcoded in this repository. Templates in `config/nodes.custom.example.json` (`workbuddy`, `zcode`) carry explicit `_UNVERIFIED_` placeholders that block execution before `spawn` until you verify them locally.
 
+> **Billing unverified.** Unlike the first-party drivers, `generic-cli` cannot prove that a custom CLI bills only against your subscription. It checks no login state, plan, or gateway configuration, and `--credits-off-confirmed` is your own declaration passed through by `signalbox`, not an independent payment-status check. The child still inherits your user profile (`HOME`/`USERPROFILE`), so locally stored credentials remain reachable. Treat every custom node as unverified until you have confirmed its billing behavior yourself; vendor-specific drivers are the way to get real verification.
+>
+> **Worktree isolation is not a sandbox.** The detached worktree only fixes the child's working directory. A CLI with file tools can still reach the main repository or any other path you can write to via absolute paths. Custom nodes are therefore read-only by routing (`require_write: true` is never sent to them), and `allowed_paths` is not enforced for their output.
+
 ---
 
 ## 1. Three-step onboarding self-check
@@ -142,6 +146,10 @@ Defaults match the original behavior; every value is validated against safe boun
 | `nodes.claude.verified_version` | `2.1.336` | `X.Y.Z`; same `X.Y` series, patch ≥ given |
 | `nodes.agy.model`, `nodes.agy.effort` | `gemini-4-hydrogen-low`, `low` | an AGY catalog slug; `low`/`medium`/`high`/`default` |
 | `nodes.agy.useG1Credits` | `false` | must stay `false` (billing safety) |
+| `nodes.claude.unknown_quota` | `allow` | `allow` or `block`. When the Claude usage panel cannot be read, `allow` proceeds (only an explicit 0% stops the run); `block` refuses with `QUOTA_UNKNOWN`. Without a configured usage helper the quota is always unknown, so `block` stops Claude entirely. |
+| `orchestrator_rate_limit.enabled` | `true` in the example | `true`/`false`; the example config now enables it (30 dispatches per hour). |
 | `handoff_lease_ttl_ms` | `14400000` (4 h) | `60000`–`604800000` |
+
+`subagent_policy` is a best-effort prompt hint: `signalbox` prepends the cap to the task text but cannot observe or enforce how many subagents a CLI actually starts. The trace therefore records `subagent_guard: "hint:N"` (or `"bypassed"`), not a verified count.
 
 Stale state is recovered automatically: a `.state-lock` or driver lease whose owning process is gone is reclaimed, and an abandoned controller handoff lease (no `--finish`) expires after `handoff_lease_ttl_ms`. Quarantined leases (a driver tree that could not be proven dead) are never reclaimed automatically. An expired handoff's worktree is left on disk because it may hold unreviewed work.
