@@ -39,7 +39,7 @@ const localConfig = loadLocalConfig();
 const executable = resolveExecutable(process.env.SIGNALBOX_CLAUDE_BIN || localConfig.claude?.executable);
 const configDir = expandHome(process.env.SIGNALBOX_CLAUDE_CONFIG_DIR || localConfig.claude?.config_dir || path.join(os.homedir(), '.claude'));
 const usageHelper = expandHome(process.env.SIGNALBOX_CLAUDE_USAGE_HELPER || localConfig.claude?.usage_helper || null);
-const verifiedVersion = '2.1.336';
+const defaultVerifiedVersion = '2.1.336';
 
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(SYSTEMROOT|WINDIR|SYSTEMDRIVE|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR|COMSPEC|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|USERNAME|USER|HOME|SHELL|LANG|LC_ALL|LC_CTYPE|TERM|XDG_CONFIG_HOME|XDG_CACHE_HOME|OS|PATHEXT)$/i.test(key)
@@ -141,7 +141,7 @@ function run(cwd, args, input = '', timeout = 180000) {
   });
 }
 
-function checkVersion(cwd) {
+function checkVersion(cwd, verifiedVersion) {
   const result = run(cwd, ['--version']);
   if (result.status !== 0) throw new Error(`Claude version detection failed (exit ${result.status ?? 'none'}).`);
   const version = /^(\d+\.\d+)\.(0|[1-9]\d*) \(Claude Code\)$/.exec(result.stdout.trim());
@@ -160,12 +160,12 @@ function checkReviewFlags(cwd, args) {
   if (missing.length) throw new Error(`Claude CLI help is missing flags required by the review entry: ${missing.join(', ')}.`);
 }
 
-function checkSubscription(cwd) {
+function checkSubscription(cwd, allowedSubscriptions) {
   const status = run(cwd, ['auth', 'status', '--json']);
   if (status.status !== 0) throw new Error('Claude authentication status failed.');
   const { loggedIn, authMethod, apiProvider, subscriptionType } = JSON.parse(status.stdout);
-  if (loggedIn !== true || authMethod !== 'claude.ai' || apiProvider !== 'firstParty' || subscriptionType !== 'pro') {
-    throw new Error('Claude Pro first-party subscription authentication was not confirmed.');
+  if (loggedIn !== true || authMethod !== 'claude.ai' || apiProvider !== 'firstParty' || !allowedSubscriptions.includes(subscriptionType)) {
+    throw new Error(`Claude first-party subscription authentication was not confirmed (allowed plans: ${allowedSubscriptions.join(', ')}).`);
   }
 
   const settings = readSettings(path.join(configDir, 'settings.json'));
@@ -236,9 +236,19 @@ function main() {
       'credits-off-confirmed': { type: 'boolean' },
       model: { type: 'string', default: 'sonnet' },
       effort: { type: 'string', default: 'medium' },
+      'allowed-subscription-types': { type: 'string', default: 'pro' },
+      'verified-version': { type: 'string', default: defaultVerifiedVersion },
+      'unknown-quota': { type: 'string', default: 'allow' },
     },
   });
+  if (!['allow', 'block'].includes(values['unknown-quota'])) throw new Error('Invalid --unknown-quota (allow or block).');
   const { check: checkOnly, model, effort } = values;
+  const allowedSubscriptions = values['allowed-subscription-types'].split(',').map(s => s.trim());
+  if (!allowedSubscriptions.length || !allowedSubscriptions.every(s => /^[a-z0-9_-]{1,32}$/.test(s))) {
+    throw new Error('Invalid --allowed-subscription-types.');
+  }
+  const verifiedVersion = values['verified-version'];
+  if (!/^\d+\.\d+\.\d+$/.test(verifiedVersion)) throw new Error('Invalid --verified-version.');
   const timeout = Number(values['dispatch-timeout-ms'] ?? 180000);
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 360000) throw new Error('Invalid inference timeout.');
   const probeOnly = checkOnly || values.quota;
@@ -258,7 +268,7 @@ function main() {
   try {
     let cliVersion;
     try {
-      cliVersion = checkVersion(cwd);
+      cliVersion = checkVersion(cwd, verifiedVersion);
     } catch (error) {
       if (!values.quota) throw error;
       process.stdout.write(JSON.stringify(unknownQuota(error.message)) + '\n');
@@ -266,7 +276,7 @@ function main() {
     }
     let auth;
     try {
-      auth = checkSubscription(cwd);
+      auth = checkSubscription(cwd, allowedSubscriptions);
     } catch (error) {
       if (!values.quota) throw error;
       process.stdout.write(JSON.stringify({ cliVersion, ...unknownQuota('Claude Pro authentication or routing could not be confirmed.') }) + '\n');
@@ -282,6 +292,11 @@ function main() {
     const usageCheck = readQuota(cwd);
     if (values.quota) {
       process.stdout.write(JSON.stringify({ ...auth, cliVersion, ...usageCheck }) + '\n');
+      return;
+    }
+    if (values['unknown-quota'] === 'block' && (usageCheck.status === 'UNKNOWN' || usageCheck.quota.some(window => !Number.isFinite(window.fraction)))) {
+      process.stdout.write(JSON.stringify({ exitCode: 1, status: 'QUOTA_UNKNOWN', cliVersion, usageCheck }) + '\n');
+      process.exitCode = 1;
       return;
     }
     if (usageCheck.quota.some(window => window.fraction === 0)) {

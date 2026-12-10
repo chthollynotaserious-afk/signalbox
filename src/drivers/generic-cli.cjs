@@ -47,6 +47,10 @@ function validateNodeConfig(cfg) {
   if (!Array.isArray(stripKeys) || !stripKeys.every(k => typeof k === 'string' && k.trim())) {
     throw new Error('billing_guard.strip_env_keys must be an array of non-empty strings.');
   }
+  const passKeys = cfg.pass_env_keys ?? [];
+  if (!Array.isArray(passKeys) || !passKeys.every(k => typeof k === 'string' && /^[A-Za-z_][A-Za-z0-9_()]*$/.test(k))) {
+    throw new Error('pass_env_keys must be an array of environment variable names.');
+  }
   if (cfg.extract_last_fence !== undefined && typeof cfg.extract_last_fence !== 'boolean') {
     throw new Error('extract_last_fence must be a boolean.');
   }
@@ -54,6 +58,7 @@ function validateNodeConfig(cfg) {
     command: cfg.command,
     args_template: cfg.args_template,
     prompt_mode: cfg.prompt_mode,
+    pass_env_keys: passKeys,
     billing_guard: {
       require_confirmed_flag: true,
       strip_env_keys: stripKeys,
@@ -62,11 +67,19 @@ function validateNodeConfig(cfg) {
   };
 }
 
-function buildChildEnv(baseEnv, stripKeys = []) {
+// Fail-closed environment: only these OS/locale basics reach the child by default.
+// Anything else (including every *_API_KEY) must be opted in via `pass_env_keys`,
+// and `strip_env_keys` always wins over both.
+const BASE_ENV_PATTERN = /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|USERNAME|USER|HOME|SHELL|LANG|LC_ALL|LC_CTYPE|TERM|XDG_CONFIG_HOME|XDG_CACHE_HOME|XDG_DATA_HOME|OS)$/i;
+
+function buildChildEnv(baseEnv, stripKeys = [], passKeys = []) {
   const blocked = new Set(stripKeys.map(k => k.toLowerCase()));
+  const passed = new Set(passKeys.map(k => k.toLowerCase()));
   const env = {};
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (blocked.has(key.toLowerCase())) continue;
+    const lower = key.toLowerCase();
+    if (blocked.has(lower)) continue;
+    if (!BASE_ENV_PATTERN.test(key) && !passed.has(lower)) continue;
     env[key] = value;
   }
   return env;
@@ -131,6 +144,7 @@ function runGenericNode(rawConfig, options) {
       promptMode: cfg.prompt_mode,
       extractLastFence: cfg.extract_last_fence,
       strippedEnvKeys: cfg.billing_guard.strip_env_keys,
+      passedEnvKeys: cfg.pass_env_keys,
     };
   }
   if (!creditsOffConfirmed) {
@@ -145,7 +159,7 @@ function runGenericNode(rawConfig, options) {
   const finalArgs = cfg.prompt_mode === 'arg'
     ? cfg.args_template.map(arg => arg.replace(/\{\{prompt\}\}/g, () => trimmedPrompt))
     : [...cfg.args_template];
-  const childEnv = buildChildEnv(baseEnv, cfg.billing_guard.strip_env_keys);
+  const childEnv = buildChildEnv(baseEnv, cfg.billing_guard.strip_env_keys, cfg.pass_env_keys);
   const result = spawnSync(cfg.command, finalArgs, {
     cwd: workdir,
     env: childEnv,

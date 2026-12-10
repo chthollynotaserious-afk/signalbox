@@ -34,6 +34,7 @@
 - **跨进程并发控制与熔断**：通过原子目录锁（`.state-lock`）与租约文件（`leases/`）在多进程间强制执行 `codex: 2`、`claude: 1`、`agy: 1` 的并发上限；节点异常或限流时自动写入 `node-health.json` 进入冷却期并按链回退。
 - **Git Worktree 写隔离与越界审计**：写任务（`require_write: true`）一律在独立的 detached worktree 中进行，释放租约（`--finish <lease_token>`）时自动比对 `allowed_paths`，发现越界修改立即标记 `review_required`。
 - **超时进程树清理**：Windows 下使用 `taskkill /T /F`、Unix 下使用 `SIGKILL` 清理超时子进程树，防止僵尸进程继续占用订阅配额。
+- **已知限制**：`subagent_policy` 只是尽力而为的提示词约束，并非运行时强制上限（trace 中记录为 `subagent_guard: "hint:N"`）；自定义 `generic-cli` 节点的计费行为未经验证，其 detached worktree 只是 Git 层面的隔离，不是操作系统级沙箱，详见[自定义节点指南](docs/CUSTOM-NODES.zh-CN.md)；无法读取 Claude 用量面板时额度按“未知”处理并继续执行，除非把 `nodes.claude.unknown_quota` 设为 `block`。编排器限流（`orchestrator_rate_limit`）在示例配置中默认启用，每小时 30 次。
 
 ---
 
