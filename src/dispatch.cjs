@@ -7,6 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
 const { extractPatch, prescreenPatch, patchContractPrompt } = require('./patch.cjs');
+const wire = require('./wire.cjs');
 
 function expandHome(targetPath) {
   if (!targetPath || typeof targetPath !== 'string') return targetPath;
@@ -33,6 +34,7 @@ const localConfig = loadLocalConfig();
 const caps = { codex: 2, claude: 1, agy: 1 };
 const state = expandHome(process.env.SIGNALBOX_STATE_DIR || localConfig.state_dir || path.join(os.homedir(), '.signalbox', 'state'));
 const treeRoot = expandHome(process.env.SIGNALBOX_WORKTREE_ROOT || localConfig.worktree_root || path.join(os.homedir(), '.signalbox', 'worktrees'));
+const artifactDir = expandHome(process.env.SIGNALBOX_ARTIFACT_DIR || localConfig.artifact_dir || path.join(os.homedir(), '.signalbox', 'artifacts'));
 const routingFile = expandHome(process.env.SIGNALBOX_ROUTING_CONFIG || path.resolve(__dirname, '..', 'config', 'routing.json'));
 const customNodesFile = expandHome(process.env.SIGNALBOX_CUSTOM_NODES_CONFIG || localConfig.custom_nodes_config || path.resolve(__dirname, '..', 'config', 'nodes.custom.json'));
 
@@ -692,6 +694,104 @@ async function route(t, c, opts, decisions) {
   return receipt('unavailable', null, decisions.length > 1, 'chain_exhausted');
 }
 
+// Relay pipeline (--chain / task.pipeline). Built-in external nodes only: codex is a
+// controller handoff and would hand control back to the upstream LLM mid-chain.
+const PIPELINE_NODES = ['claude', 'agy'];
+const MAX_PIPELINE = 8;
+
+function parsePipeline(cliValue, taskValue) {
+  const fromCli = cliValue === undefined ? undefined : String(cliValue).split(',').map(s => s.trim());
+  check(taskValue === undefined || Array.isArray(taskValue), 'invalid_pipeline');
+  if (fromCli !== undefined && taskValue !== undefined) {
+    check(JSON.stringify(fromCli) === JSON.stringify(taskValue), 'invalid_pipeline');
+  }
+  const list = fromCli ?? taskValue;
+  if (list === undefined) return null;
+  check(list.length >= 2 && list.length <= MAX_PIPELINE && list.every(n => typeof n === 'string' && PIPELINE_NODES.includes(n)), 'invalid_pipeline');
+  return list;
+}
+
+function writeRelayArtifact(taskId, n, line) {
+  fs.mkdirSync(artifactDir, { recursive: true });
+  const file = path.join(artifactDir, `${taskId}_step${n}.md`);
+  const temp = file + '.' + randomUUID();
+  fs.writeFileSync(temp, line + '\n', { flag: 'wx', mode: 0o600 });
+  fs.renameSync(temp, file);
+  return file;
+}
+
+async function runChain(t, c, opts, decisions, pipeline) {
+  check(!opts.check && !t.require_write && !t.deliver_patch, 'invalid_pipeline');
+  const aborted = (node, n, reason, output, artifacts, failed) =>
+    ({ ...receipt('chain_aborted', node, false, reason, output, artifacts), failed_step: { step: n, node, ...failed } });
+  // Authorize every hop before the first one runs, so a refused hop never leaves a half-run chain.
+  for (const [idx, node] of pipeline.entries()) {
+    if (!opts['allow-' + node]) return aborted(node, idx + 1, 'recipient_not_authorized', null, [], { status: null, wire: null });
+    if (node === 'claude' && !opts['credits-off-confirmed']) return aborted(node, idx + 1, 'billing_unconfirmed', null, [], { status: null, wire: null });
+  }
+  if (opts['dry-run']) {
+    decisions.push(...pipeline.map((node, idx) => ({ node, step: idx + 1, reason: 'simulated' })));
+    return receipt('dry_run', pipeline[0], false, 'simulated', null, [{ type: 'relay_plan', pipeline }]);
+  }
+  if (c.orchestrator_rate_limit.enabled) {
+    const rate = await locked(() => consumeHourlyRateLimit(c.orchestrator_rate_limit));
+    if (!rate.allowed) return receipt('quota_guard_tripped', null, false, 'orchestrator_rate_limit_exceeded');
+  }
+  const timeoutMs = Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity);
+  const artifacts = [];
+  let context = t.context_payload;
+  let lastWire = null;
+  for (const [idx, node] of pipeline.entries()) {
+    const n = idx + 1;
+    const hasArtifact = n > 1;
+    const step = { node, step: n };
+    decisions.push(step);
+    const lease = await locked(() => acquire(node, t, c));
+    if (lease.reason) { step.reason = lease.reason; return aborted(node, n, lease.reason, null, artifacts, { status: null, wire: null }); }
+    if (lease.reclaimed) step.stale_lease_reclaimed = lease.reclaimed;
+    let g;
+    try {
+      g = await wire.gate(attempt => {
+        const body = attempt === 0 ? wire.wireContractPrompt(n, hasArtifact) + '\n\n' + context : wire.retryPrompt(n, hasArtifact, context);
+        return driver(node, c, applySubagentPolicy(body, c.subagent_policy), false, timeoutMs);
+      }, n);
+    } finally {
+      // The lease is always released (or quarantined), including when the driver call throws.
+      const result = g?.result ?? { reason: 'driver_failed', quarantine: false };
+      await locked(() => {
+        if (result.reason && result.reason !== 'prompt_too_large' && !(result.reason === 'timeout' && result.reclaimed)) {
+          const h = health(c);
+          h[node] = { failed_at: new Date().toISOString(), until: Date.now() + c.cooldown_ms, reason: result.reason };
+          atomic(path.join(state, 'node-health.json'), h);
+        }
+        if (result.quarantine) atomic(lease.file, { ...lease.data, quarantined: true });
+        else release(lease);
+      });
+    }
+    step.exit_code = g.result.code;
+    step.attempts = g.attempts;
+    if (g.result.reclaimed) step.tree_terminated = true;
+    if (!g.ok) {
+      if (g.kind === 'driver') {
+        step.reason = g.result.reason;
+        return aborted(node, n, g.result.reason, null, artifacts, { status: null, wire: null });
+      }
+      step.reason = 'wire_gate';
+      return aborted(node, n, 'wire_gate', g.result.output, artifacts, { status: wire.INVALID_WIRE_FORMAT, wire: g.block });
+    }
+    lastWire = g.wire;
+    if (g.wire.status !== 'OK') {
+      step.reason = 'step_' + g.wire.status.toLowerCase();
+      return aborted(node, n, step.reason, g.wire.line, artifacts, { status: g.wire.status, wire: g.wire.line });
+    }
+    step.reason = 'completed';
+    const file = writeRelayArtifact(t.task_id, n, g.wire.line);
+    artifacts.push({ type: 'relay', step: n, node, path: file, wire: g.wire.line });
+    context = file;
+  }
+  return receipt('completed', pipeline.at(-1), false, 'completed', lastWire.line, artifacts);
+}
+
 async function finish(token) {
   check(tokenPattern.test(token), 'invalid_lease_token');
   return locked(() => {
@@ -733,6 +833,7 @@ async function main() {
         'allow-agy': { type: 'boolean' },
         'allow-custom': { type: 'boolean' },
         'allow-node': { type: 'string', multiple: true },
+        chain: { type: 'string' },
         'json-stdin': { type: 'boolean' },
         'timeout-ms': { type: 'string' },
         check: { type: 'boolean' },
@@ -752,7 +853,8 @@ async function main() {
       const t = await stdin();
       validate(t, c);
       task_id = t.task_id; intent = t.intent;
-      result = await route(t, c, o, decisions);
+      const pipeline = parsePipeline(o.chain, t?.pipeline);
+      result = pipeline ? await runChain(t, c, o, decisions, pipeline) : await route(t, c, o, decisions);
     }
   } catch (e) {
     const reason = /^[a-z_]+$/.test(e.message) ? e.message : 'dispatch_error';

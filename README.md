@@ -262,6 +262,15 @@ A global install keeps example configs inside the package directory, so point `S
 
 ---
 
+### Relay pipeline (`--chain`)
+
+`sigbox --chain claude,agy ...` (or `"pipeline": ["claude", "agy"]` in the task JSON) runs the nodes
+back to back without returning to the upstream controller. Each worker must answer with one
+micro-tagged line (`T1 s:OK f:<files> v:<verification> e:<error|-> a:<assumptions|->`); on `s:OK` the
+line is saved as `~/.signalbox/artifacts/<task_id>_step<n>.md` and that path becomes the next node's
+`context_payload`. Any `s:BLK`, `s:OS`, `s:RTY` or invalid reply aborts the chain and releases all
+leases. Details are in [PROTOCOL.md](PROTOCOL.md).
+
 ## Compatibility Baseline and Disclaimers
 
 Review these technical boundaries before putting `signalbox` in front of local subscriptions:
