@@ -58,6 +58,21 @@ const LOCK_NO_OWNER_STALE_MS = 10000;
 const LOCK_MAX_AGE_MS = 60000;
 const DEFAULT_HANDOFF_TTL_MS = 4 * 3600000;
 
+// Linux only: true while any non-zombie process is left in process group pgid. kill(-pgid, 0)
+// also succeeds for zombies, which pile up when PID 1 of a container never reaps orphans.
+function groupHasLiveMember(pgid) {
+  let names;
+  try { names = fs.readdirSync('/proc'); } catch { return true; }
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat;
+    try { stat = fs.readFileSync(`/proc/${name}/stat`, 'utf8'); } catch { continue; }
+    const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (Number(rest[2]) === pgid && rest[0] !== 'Z') return true;
+  }
+  return false;
+}
+
 function pidAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; }
@@ -542,6 +557,7 @@ function driver(node, c, input, probe, timeout, workdir = null) {
         for (;;) {
           try { process.kill(target, 0); }
           catch (e) { gone = e.code === 'ESRCH'; break; }
+          if (process.platform === 'linux' && !groupHasLiveMember(child.pid)) { gone = true; break; }
           if (Date.now() >= deadline) break;
           await sleep(10);
         }

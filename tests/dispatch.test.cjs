@@ -217,6 +217,16 @@ test('distinct detached worktree reports tracked, untracked and out-of-scope cha
   assert.equal(fs.readFileSync(path.join(root, 'sample.txt'), 'utf8'), 'base\n');
 });
 
+// A killed process is gone once kill(pid, 0) reports ESRCH, or on Linux once it is only a
+// zombie: containers whose PID 1 never reaps orphans leave killed descendants as <defunct>.
+function processGone(pid) {
+  try { process.kill(pid, 0); } catch (e) { return e.code === 'ESRCH'; }
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+  } catch { return false; }
+}
+
 test('timeout kills driver and descendant before the next request reuses the slot', async t => {
   const root = fixture(t);
   const file = path.join(root, 'config', 'routing.json');
@@ -233,7 +243,7 @@ test('timeout kills driver and descendant before the next request reuses the slo
   const first = await run(root, flags);
   assert.equal(first.receipt.output, 'AGY_FIXTURE_OK');
   for (const pid of JSON.parse(fs.readFileSync(path.join(root, 'pids'), 'utf8'))) {
-    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    assert.equal(processGone(pid), true, `pid ${pid} still running`);
   }
   assert.deepEqual(findFiles(root, /^claude-0\.json$/), []);
   fakeDriver(root, 'claude', claudeOK);
