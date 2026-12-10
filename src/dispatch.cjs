@@ -6,6 +6,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
+const { extractPatch, prescreenPatch, patchContractPrompt } = require('./patch.cjs');
 
 function expandHome(targetPath) {
   if (!targetPath || typeof targetPath !== 'string') return targetPath;
@@ -279,6 +280,10 @@ function validate(t, c) {
     );
   }
   check(!t.require_write || t.allowed_paths.length > 0, 'empty_write_scope');
+  check(t.deliver_patch === undefined || typeof t.deliver_patch === 'boolean', 'invalid_scope');
+  // Patch delivery is the read-only way to get code out of an external node: it needs a scope
+  // to check against and cannot be combined with a local write task.
+  check(!t.deliver_patch || (!t.require_write && t.allowed_paths.length > 0), 'invalid_patch_request');
 }
 
 function health(c) {
@@ -415,6 +420,40 @@ function diff(tree, allowed) {
     untracked: added,
     outside_scope: outside,
   };
+}
+
+// Applies an external node's candidate patch inside a throwaway detached worktree and
+// reports what it really changed. Nothing is ever applied to the main checkout: the
+// controller receives the patch plus this verdict and decides.
+function verifyPatch(outputText, allowed) {
+  const invalid = (reason, extra = {}) => ({ type: 'patch', valid: false, reason, files: [], outside_scope: [], ...extra });
+  const patch = extractPatch(outputText);
+  if (patch === null) return invalid('no_patch_found');
+  const screen = prescreenPatch(patch);
+  if (!screen.ok) return invalid(screen.reason);
+  let tree;
+  try { tree = allocateTree(); } catch { return invalid('worktree_unavailable'); }
+  const patchFile = path.join(path.dirname(tree.worktree), 'candidate.patch');
+  try {
+    fs.writeFileSync(patchFile, patch, 'utf8');
+    const applied = spawnSync('git', ['apply', '--whitespace=nowarn', patchFile], {
+      cwd: tree.worktree, encoding: 'utf8', timeout: 30000, windowsHide: true,
+    });
+    if (applied.status !== 0) return invalid('apply_failed', { detail: String(applied.stderr ?? '').trim().slice(0, 400) });
+    const d = diff(tree, allowed);
+    const files = [...d.changed, ...d.untracked];
+    const valid = d.outside_scope.length === 0 && files.length > 0;
+    return {
+      type: 'patch', valid, ...(valid ? {} : { reason: files.length ? 'outside_scope' : 'empty_patch' }),
+      patch, sha256: require('node:crypto').createHash('sha256').update(patch).digest('hex'),
+      base: tree.base, files, stat: d.stat, outside_scope: d.outside_scope,
+    };
+  } catch {
+    return invalid('verification_error');
+  } finally {
+    try { fs.unlinkSync(patchFile); } catch {}
+    removeTree(tree.worktree);
+  }
 }
 
 function driver(node, c, input, probe, timeout, workdir = null) {
@@ -600,7 +639,8 @@ async function route(t, c, opts, decisions) {
         return receipt('failed', node, i > 0, step.reason, null, tree ? [tree] : []);
       }
     }
-    const payload = opts.check ? '' : applySubagentPolicy(t.context_payload, c.subagent_policy);
+    const body = t.deliver_patch ? patchContractPrompt(t.allowed_paths) + '\n\n' + t.context_payload : t.context_payload;
+    const payload = opts.check ? '' : applySubagentPolicy(body, c.subagent_policy);
     const timeoutMs = Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity);
     let customTree = null;
     let mainBefore = null;
@@ -640,6 +680,13 @@ async function route(t, c, opts, decisions) {
     });
     // Never fall back to another node after one may have modified the main checkout.
     if (result.reason === 'main_repo_modified') return receipt('failed', node, i > 0, 'main_repo_modified');
+    if (!result.reason && !opts.check && t.deliver_patch) {
+      const artifact = verifyPatch(result.output, t.allowed_paths);
+      step.patch = { valid: artifact.valid, reason: artifact.reason ?? null, files: artifact.files?.length ?? 0 };
+      return artifact.valid
+        ? receipt('completed', node, i > 0, 'completed', result.output, [artifact])
+        : receipt('patch_rejected', node, i > 0, artifact.reason, result.output, [artifact]);
+    }
     if (!result.reason) return receipt(opts.check ? 'checked' : 'completed', node, i > 0, opts.check ? 'preflight_passed' : 'completed', result.output);
   }
   return receipt('unavailable', null, decisions.length > 1, 'chain_exhausted');

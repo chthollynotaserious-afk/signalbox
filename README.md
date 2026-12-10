@@ -94,6 +94,7 @@ signalbox/
 │   └── USER-GUIDE.zh-CN.md                   # Same guide in Simplified Chinese
 ├── src/
 │   ├── dispatch.cjs                          # Entry point (leases, cooldown, worktree isolation, traces)
+│   ├── patch.cjs                             # Patch Artifact helpers (extract and pre-screen a unified diff)
 │   └── drivers/
 │       ├── agy-cli.cjs                       # AGY CLI driver (ephemeral strict config, quota pre-check)
 │       ├── claude-cli.cjs                    # Claude Code CLI driver (first-party Pro check, redaction)

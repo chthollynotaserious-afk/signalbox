@@ -56,6 +56,7 @@ function fixture(t) {
   fs.mkdirSync(path.join(root, 'config'), { recursive: true });
   fs.mkdirSync(path.join(root, 'state'), { recursive: true });
   fs.copyFileSync(path.join(repoRoot, 'src', 'dispatch.cjs'), path.join(root, 'src', 'dispatch.cjs'));
+  fs.copyFileSync(path.join(repoRoot, 'src', 'patch.cjs'), path.join(root, 'src', 'patch.cjs'));
   fs.copyFileSync(path.join(repoRoot, 'config', 'routing.example.json'), path.join(root, 'config', 'routing.json'));
   return root;
 }
@@ -854,6 +855,102 @@ console.log(JSON.stringify({ exitCode: 0, status: 'SUCCESS', response: 'AGY_CFG_
   c.nodes.agy.verified_version = 'v1.6';
   fs.writeFileSync(file, JSON.stringify(c));
   assert.equal((await run(root, ['--allow-agy'], { ...request, intent: 'quick_check' })).receipt.exit_reason, 'unsafe_driver_settings');
+});
+
+// ---------------------------------------------------------------------------
+// Patch Artifact contract (deliver_patch)
+// ---------------------------------------------------------------------------
+
+function claudeAnswers(text, capture = false) {
+  return (capture ? "fs.writeFileSync(path.join(__dirname, '..', '..', 'captured-input'), fs.readFileSync(0, 'utf8'));\n" : '')
+    + 'console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: \'result\', subtype: \'success\', is_error: false, result: '
+    + JSON.stringify(text) + ' } }));';
+}
+
+function patchFixture(t, answer, capture = false) {
+  const root = fixture(t);
+  const git = args => assert.equal(spawnSync('git', args, { cwd: root }).status, 0);
+  git(['init', '-q']);
+  fs.writeFileSync(path.join(root, 'sample.txt'), 'base\n');
+  git(['add', 'sample.txt']);
+  git(['-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'base']);
+  fakeDriver(root, 'claude', claudeAnswers(answer, capture));
+  return root;
+}
+
+const patchRequest = { ...request, deliver_patch: true };
+const goodDiff = 'diff --git a/sample.txt b/sample.txt\n--- a/sample.txt\n+++ b/sample.txt\n@@ -1 +1 @@\n-base\n+changed\n';
+
+test('patch helpers: extractPatch prefers the last diff fence; prescreen rejects unreviewable shapes', () => {
+  const { extractPatch, prescreenPatch } = require(path.join(repoRoot, 'src', 'patch.cjs'));
+  const fenced = 'intro\n```js\nconsole.log(1)\n```\nmid\n```diff\n' + goodDiff + '```\nbye\n';
+  assert.equal(extractPatch(fenced), goodDiff);
+  assert.equal(extractPatch(goodDiff.trim()), goodDiff);
+  assert.equal(extractPatch('just prose, no diff here'), null);
+  assert.equal(extractPatch('```js\nnope\n```'), null);
+  assert.equal(prescreenPatch(goodDiff).ok, true);
+  const header = 'diff --git a/a b/a\n';
+  for (const [body, reason] of [
+    ['rename from a\nrename to b\n', 'unsupported_rename_or_copy'],
+    ['GIT binary patch\nliteral 1\n', 'unsupported_binary'],
+    ['Binary files a/a and b/a differ\n', 'unsupported_binary'],
+    ['new file mode 120000\n', 'unsupported_file_mode'],
+    ['new file mode 160000\n', 'unsupported_file_mode'],
+  ]) assert.equal(prescreenPatch(header + body).reason, reason);
+  assert.equal(prescreenPatch('diff --git "a/x y" "b/x y"\n').reason, 'unsupported_path_quoting');
+  assert.equal(prescreenPatch('no header at all').reason, 'no_files');
+  assert.equal(prescreenPatch(header + '+' + 'x'.repeat(600 * 1024) + '\n').reason, 'patch_too_large');
+});
+
+test('deliver_patch returns a verified patch artifact and never touches the main checkout', async t => {
+  const root = patchFixture(t, 'Here is the fix:\n```diff\n' + goodDiff + '```\n', true);
+  const { receipt: r, code } = await run(root, flags, patchRequest);
+  assert.equal(code, 0);
+  assert.equal(r.status, 'completed');
+  const a = r.artifacts[0];
+  assert.equal(a.type, 'patch');
+  assert.equal(a.valid, true);
+  assert.deepEqual(a.files, ['sample.txt']);
+  assert.deepEqual(a.outside_scope, []);
+  assert.match(a.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(a.patch, goodDiff);
+  assert.equal(fs.readFileSync(path.join(root, 'sample.txt'), 'utf8'), 'base\n');
+  assert.match(fs.readFileSync(path.join(root, 'captured-input'), 'utf8'), /patch_contract.*sample\.txt/s);
+  assert.deepEqual(fs.existsSync(path.join(root, 'trees')) ? fs.readdirSync(path.join(root, 'trees')) : [], []);
+  assert.equal(traceRows(root)[0].decisions[0].patch.valid, true);
+});
+
+test('deliver_patch rejects out-of-scope, unappliable and missing patches with a reason', async t => {
+  const cases = [
+    ['diff --git a/other.txt b/other.txt\nnew file mode 100644\n--- /dev/null\n+++ b/other.txt\n@@ -0,0 +1 @@\n+x\n', 'outside_scope'],
+    ['diff --git a/sample.txt b/sample.txt\n--- a/sample.txt\n+++ b/sample.txt\n@@ -1 +1 @@\n-WRONG\n+changed\n', 'apply_failed'],
+    ['No code, only prose.', 'no_patch_found'],
+  ];
+  for (const [diffText, reason] of cases) {
+    const root = patchFixture(t, '```diff\n' + diffText + '```\n');
+    const { receipt: r, code } = await run(root, flags, patchRequest);
+    assert.equal(code, 1, reason);
+    assert.equal(r.status, 'patch_rejected', reason);
+    assert.equal(r.exit_reason, reason);
+    assert.equal(r.artifacts[0].valid, false);
+    assert.equal(fs.readFileSync(path.join(root, 'sample.txt'), 'utf8'), 'base\n');
+    if (reason === 'outside_scope') assert.deepEqual(r.artifacts[0].outside_scope, ['other.txt']);
+  }
+});
+
+test('deliver_patch request validation fails closed', async t => {
+  const root = fixture(t);
+  fakeDriver(root, 'claude', claudeOK);
+  for (const [bad, reason] of [
+    [{ require_write: true }, 'invalid_patch_request'],
+    [{ allowed_paths: [] }, 'invalid_patch_request'],
+    [{ deliver_patch: 'yes' }, 'invalid_scope'],
+  ]) {
+    const res = await run(root, flags, { ...patchRequest, ...bad });
+    assert.equal(res.code, 1);
+    assert.equal(res.receipt.exit_reason, reason);
+  }
+  assert.deepEqual(findFiles(root, /^called-/), []);
 });
 
 test('config() values are user-configurable within safe bounds', async t => {

@@ -20,7 +20,7 @@ signalbox 没有图形界面。你通过 `stdin` 给它一份 JSON 请求，它�
 
 多数现象都可以由两条规则解释：
 
-- **外部节点只读。** `require_write: true` 的请求绝不会发给 `claude` 或 `agy`，而是交还给本地主控，在隔离的 worktree 里处理。
+- **外部节点只读。** `require_write: true` 的请求绝不会发给 `claude` 或 `agy`，而是交还给本地主控，在隔离的 worktree 里处理。若仍想从外部节点拿到代码，请用 `deliver_patch` 要一份可审阅的补丁（第 6b 节）。
 - **默认答案是拒绝。** 只要无法确认某次运行已获授权且不会产生额外扣费，signalbox 就跳过该节点，并说明原因。
 
 ---
@@ -67,6 +67,8 @@ PowerShell 下请先把请求拼成字符串再管道传入，写法见 README�
 | `context_payload` | 字符串 | 发给节点的文本。不能为空，且不超过 512 KiB。只发能完成任务的最小脱敏摘录。 |
 | `require_write` | 布尔 | 任务需要修改文件时为 `true`，此时外部节点会被跳过。 |
 | `allowed_paths` | 字符串数组 | 任务允许触及的仓库相对路径，用 `/` 分隔，最多 128 项。`require_write` 为 `true` 时不能为空。`.git` 之类的路径会被拒绝。 |
+
+| `deliver_patch` | 布尔，可选 | 为 `true` 时，要求外部节点以可审阅的补丁作答（见[第 6b 节](#6b-外部节点的补丁交付)）。需要 `allowed_paths` 非空且 `require_write: false`，否则报 `invalid_patch_request`。 |
 
 整个请求不得超过 1 MiB。
 
@@ -153,6 +155,30 @@ PowerShell 下请先把请求拼成字符串再管道传入，写法见 README�
 5. 把验收通过的改动，用你平时的 Git 流程自行合入主分支。
 
 请妥善保管令牌：`unknown_lease` 表示没有与之匹配的有效租约。
+
+---
+
+## 6b. 外部节点的补丁交付
+
+外部节点依然只读，但仍然可以把代码交给你。发送一个普通的只读请求，加上 `"deliver_patch": true`，并在 `allowed_paths` 里写明它可以改的文件：
+
+```bash
+echo '{"task_id":"fix-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"修复 ... 里的差一错误","require_write":false,"deliver_patch":true}' | node src/dispatch.cjs --allow-claude --credits-off-confirmed
+```
+
+signalbox 会要求节点只回复一个 unified diff，然后**在一个用完即弃的 detached worktree 里实际应用它**，并对照 `allowed_paths` 核查真正改了什么。主工作区永远不会被应用任何改动。回执的 `artifacts[0]` 带有核查结论：
+
+| 字段 | 含义 |
+| --- | --- |
+| `type` | 恒为 `"patch"`。 |
+| `valid` | 只有补丁能干净应用、至少改了一个文件、且没有越出 `allowed_paths` 时才为 `true`。 |
+| `patch` / `sha256` | 提取出的 diff 文本及其哈希。 |
+| `files` / `stat` / `outside_scope` | 补丁改了哪些文件、`git diff --stat` 结果，以及落在 `allowed_paths` 之外的路径。 |
+| `base` | 核查所依据的 `HEAD` 提交。 |
+
+`valid` 为 `true` 时状态是 `completed`；否则状态是 `patch_rejected`（退出码 1），`exit_reason` 给出原因：`no_patch_found`、`apply_failed`、`outside_scope`、`empty_patch`、`patch_too_large`、`too_many_files`，或不受支持的形态（`unsupported_rename_or_copy`、`unsupported_binary`、`unsupported_file_mode`、`unsupported_path_quoting`）。节点的原始回答仍在 `output` 里。
+
+验证正确性是你的主控的事，不是 signalbox 的：请在候选补丁上重跑测试，再自行应用（例如 `git apply`）。`valid` 只表示“能干净应用且没越界”，不表示“正确”。补丁被拒绝后不会自动让另一个节点重做，由主控决定下一步。涉及重命名、复制，或修改二进制文件、符号链接、子模块的补丁会被直接拒绝；换行被改成 CRLF 的 diff 通常会以 `apply_failed` 失败。
 
 ---
 
