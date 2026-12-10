@@ -193,7 +193,9 @@ function driver(node, c, input, probe, timeout) {
   if (probe) args.push('--check');
   else if (isClaude) args.push('--credits-off-confirmed');
   return new Promise(resolve => {
-    const child = spawn(process.execPath, args, { cwd: __dirname, windowsHide: true, stdio: 'pipe' });
+    const child = spawn(process.execPath, args, {
+      cwd: __dirname, windowsHide: true, detached: process.platform !== 'win32', stdio: 'pipe',
+    });
     let stdout = '', stderr = '', stopped = '', size = 0;
     let treeKilled = false;
     function stop(reason) {
@@ -206,7 +208,12 @@ function driver(node, c, input, probe, timeout) {
         });
         treeKilled = killed.status === 0;
       } else if (child.pid) {
-        treeKilled = child.kill('SIGKILL');
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          treeKilled = true;
+        } catch (e) {
+          treeKilled = e.code === 'ESRCH';
+        }
       }
       if (!treeKilled) {
         child.kill();
@@ -223,11 +230,18 @@ function driver(node, c, input, probe, timeout) {
     child.stdout.on('data', s => collect(s, true)); child.stderr.on('data', s => collect(s, false));
     child.stdin.on('error', () => {});
     child.on('error', () => { clearTimeout(timer); resolve({ reason: 'spawn_failed', code: null }); });
-    child.on('close', code => {
+    child.on('close', async code => {
       clearTimeout(timer);
       if (stopped) {
         let gone = false;
-        try { process.kill(child.pid, 0); } catch (e) { gone = e.code === 'ESRCH'; }
+        const target = process.platform === 'win32' ? child.pid : -child.pid;
+        const deadline = Date.now() + 500;
+        for (;;) {
+          try { process.kill(target, 0); }
+          catch (e) { gone = e.code === 'ESRCH'; break; }
+          if (Date.now() >= deadline) break;
+          await sleep(10);
+        }
         const reclaimed = treeKilled && gone;
         return resolve({ code, reason: stopped, quarantine: !reclaimed, reclaimed });
       }
