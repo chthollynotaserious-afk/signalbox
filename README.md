@@ -1,8 +1,25 @@
-# cli-mesh
+# signalbox
+
+> Local-first CLI router and scheduler that reuses your logged-in subscriptions with fail-closed billing guardrails.
 
 零依赖的本地多代理 CLI 调度器（Zero-dependency Local Multi-Agent CLI Dispatcher）。
 
-帮助个人开发者在本地安全复用已登录的第一方订阅 CLI（如 Claude Code、Antigravity / AGY CLI、Codex 等主控端），内置**防额外扣费硬锁**、**跨进程并发槽位控制（`2+1+1`）**、**节点熔断冷却**、**Git Worktree 写隔离**以及**主控二次证据验收闭环**。
+信号楼不驾驶列车。它只决定哪一条进路可以开放、哪一段轨道此刻被占用，并在条件不明时保持红灯。signalbox 对本地 CLI 做同样的事：把任务排定到已登录的第一方订阅 CLI（如 Claude Code、Antigravity / AGY CLI、Codex 等主控端），在多个进程之间联锁槽位，在任何可能产生额外扣费的路径上直接断开。
+
+具体而言，它内置**防额外扣费硬锁**、**跨进程并发槽位控制（`2+1+1`）**、**节点熔断冷却**、**Git Worktree 写隔离**以及**主控二次证据验收闭环**。
+
+---
+
+## 核心概念
+
+下列名称是对既有机制的比喻，不引入新的行为。
+
+| 隐喻 | 对应机制 | 实现位置 |
+| --- | --- | --- |
+| **The Tablet**（路牌） | 跨进程槽位锁：原子目录锁（`.state-lock`）与租约文件（`leases/`）。持有租约者才可进入区间，并发上限为 `codex: 2`、`claude: 1`、`agy: 1`。 | `src/dispatch.cjs` |
+| **The Siding**（侧线） | 写任务（`require_write: true`）在独立的 Git detached worktree 中运行，主线不受影响；`--finish` 时比对 `allowed_paths`，越界即标记 `review_required`。 | `src/dispatch.cjs` |
+| **Deadman's Handle**（死人手柄） | 防扣费 fail-closed 硬锁：无法确认处于第一方订阅、且未显式确认 credits 关闭时，子进程不会启动。 | `src/drivers/claude-cli.cjs`、`src/drivers/agy-cli.cjs` |
+| **Red Aspect**（红灯） | 熔断冷却：节点异常或限流后写入 `node-health.json`，冷却期内显示红灯，请求按链回退。 | `src/dispatch.cjs` |
 
 ---
 
@@ -42,7 +59,7 @@
 ### 目录结构
 
 ```text
-cli-mesh-oss/
+signalbox/
 ├── config/
 │   ├── local.example.json          # 本机路径与浏览器占位配置模板
 │   └── routing.example.json        # 通用路由链、超时与预算模式配置模板
@@ -83,15 +100,15 @@ cp config/local.example.json config/local.json
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `CLI_MESH_ROUTING_CONFIG` | 路由配置文件路径 | `<repo>/config/routing.json` |
-| `CLI_MESH_LOCAL_CONFIG` | 本机路径配置文件路径 | `<repo>/config/local.json` |
-| `CLI_MESH_STATE_DIR` | 租约、健康状态与追踪日志目录 | `~/.cli-mesh/state` |
-| `CLI_MESH_WORKTREE_ROOT` | 写任务 detached worktree 根目录 | `~/.cli-mesh/worktrees` |
-| `CLI_MESH_CLAUDE_BIN` | Claude CLI 可执行文件或命令名 | `claude`（或本机默认安装路径） |
-| `CLI_MESH_CLAUDE_CONFIG_DIR` | Claude 配置目录 | `~/.claude` |
-| `CLI_MESH_CLAUDE_USAGE_HELPER` | 可选的独立 `/usage` 面板解析脚本 | `null` |
-| `CLI_MESH_AGY_BIN` | AGY CLI 可执行文件或命令名 | `agy`（或本机默认安装路径） |
-| `CLI_MESH_AGY_SETTINGS_DIR` | AGY 设置目录 | `~/.gemini` |
+| `SIGNALBOX_ROUTING_CONFIG` | 路由配置文件路径 | `<repo>/config/routing.json` |
+| `SIGNALBOX_LOCAL_CONFIG` | 本机路径配置文件路径 | `<repo>/config/local.json` |
+| `SIGNALBOX_STATE_DIR` | 租约、健康状态与追踪日志目录 | `~/.signalbox/state` |
+| `SIGNALBOX_WORKTREE_ROOT` | 写任务 detached worktree 根目录 | `~/.signalbox/worktrees` |
+| `SIGNALBOX_CLAUDE_BIN` | Claude CLI 可执行文件或命令名 | `claude`（或本机默认安装路径） |
+| `SIGNALBOX_CLAUDE_CONFIG_DIR` | Claude 配置目录 | `~/.claude` |
+| `SIGNALBOX_CLAUDE_USAGE_HELPER` | 可选的独立 `/usage` 面板解析脚本 | `null` |
+| `SIGNALBOX_AGY_BIN` | AGY CLI 可执行文件或命令名 | `agy`（或本机默认安装路径） |
+| `SIGNALBOX_AGY_SETTINGS_DIR` | AGY 设置目录 | `~/.gemini` |
 
 ### 3. 标准请求与调用示例
 
@@ -168,7 +185,7 @@ $request | node .\src\dispatch.cjs --allow-claude --credits-off-confirmed --allo
   "output": { "lease_token": "550e8400-e29b-41d4-a716-446655440000" },
   "artifacts": [
     {
-      "worktree": "/path/to/.cli-mesh/worktrees/dispatch-.../repo",
+      "worktree": "/path/to/.signalbox/worktrees/dispatch-.../repo",
       "base": "abc1234...",
       "stat": "",
       "changed": [],

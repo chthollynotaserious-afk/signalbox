@@ -16,8 +16,8 @@ function expandHome(targetPath) {
 }
 
 function loadLocalConfig() {
-  const localPath = process.env.CLI_MESH_LOCAL_CONFIG
-    ? expandHome(process.env.CLI_MESH_LOCAL_CONFIG)
+  const localPath = process.env.SIGNALBOX_LOCAL_CONFIG
+    ? expandHome(process.env.SIGNALBOX_LOCAL_CONFIG)
     : path.resolve(__dirname, '..', 'config', 'local.json');
   try {
     return JSON.parse(fs.readFileSync(localPath, 'utf8').replace(/^\uFEFF/, ''));
@@ -29,9 +29,9 @@ function loadLocalConfig() {
 
 const localConfig = loadLocalConfig();
 const caps = { codex: 2, claude: 1, agy: 1 };
-const state = expandHome(process.env.CLI_MESH_STATE_DIR || localConfig.state_dir || path.join(os.homedir(), '.cli-mesh', 'state'));
-const treeRoot = expandHome(process.env.CLI_MESH_WORKTREE_ROOT || localConfig.worktree_root || path.join(os.homedir(), '.cli-mesh', 'worktrees'));
-const routingFile = expandHome(process.env.CLI_MESH_ROUTING_CONFIG || path.resolve(__dirname, '..', 'config', 'routing.json'));
+const state = expandHome(process.env.SIGNALBOX_STATE_DIR || localConfig.state_dir || path.join(os.homedir(), '.signalbox', 'state'));
+const treeRoot = expandHome(process.env.SIGNALBOX_WORKTREE_ROOT || localConfig.worktree_root || path.join(os.homedir(), '.signalbox', 'worktrees'));
+const routingFile = expandHome(process.env.SIGNALBOX_ROUTING_CONFIG || path.resolve(__dirname, '..', 'config', 'routing.json'));
 
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 const tokenPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;

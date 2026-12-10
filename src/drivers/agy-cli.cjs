@@ -15,8 +15,8 @@ function expandHome(targetPath) {
 }
 
 function loadLocalConfig() {
-  const localPath = process.env.CLI_MESH_LOCAL_CONFIG
-    ? expandHome(process.env.CLI_MESH_LOCAL_CONFIG)
+  const localPath = process.env.SIGNALBOX_LOCAL_CONFIG
+    ? expandHome(process.env.SIGNALBOX_LOCAL_CONFIG)
     : path.resolve(__dirname, '..', '..', 'config', 'local.json');
   try {
     return JSON.parse(readFileSync(localPath, 'utf8').replace(/^\uFEFF/, ''));
@@ -37,8 +37,8 @@ function resolveExecutable(configured) {
 
 const verifiedVersion = '1.5.27';
 const localConfig = loadLocalConfig();
-const executable = resolveExecutable(process.env.CLI_MESH_AGY_BIN || localConfig.agy?.executable);
-const settingsDir = expandHome(process.env.CLI_MESH_AGY_SETTINGS_DIR || localConfig.agy?.settings_dir || path.join(os.homedir(), '.gemini'));
+const executable = resolveExecutable(process.env.SIGNALBOX_AGY_BIN || localConfig.agy?.executable);
+const settingsDir = expandHome(process.env.SIGNALBOX_AGY_SETTINGS_DIR || localConfig.agy?.settings_dir || path.join(os.homedir(), '.gemini'));
 
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(SYSTEMROOT|WINDIR|SYSTEMDRIVE|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|COMSPEC|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432|PROGRAMDATA|ALLUSERSPROFILE|PUBLIC|USERNAME|USER|HOME|SHELL|LANG|LC_ALL|LC_CTYPE|TERM|XDG_CONFIG_HOME|XDG_CACHE_HOME|OS|PATHEXT)$/i.test(key)
@@ -127,7 +127,7 @@ function main() {
   if (!probeOnly && !prompt) throw new Error('Provide the authorized prompt on UTF-8 stdin.');
   checkProviderSettings();
 
-  const cwd = mkdtempSync(path.join(os.tmpdir(), 'cli-mesh-agy-'));
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'signalbox-agy-'));
   const config = cwd + '.json';
   try {
     const cliVersion = run(cwd, 'version detection', ['--version']).trim();

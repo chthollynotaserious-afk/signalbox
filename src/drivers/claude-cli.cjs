@@ -15,8 +15,8 @@ function expandHome(targetPath) {
 }
 
 function loadLocalConfig() {
-  const localPath = process.env.CLI_MESH_LOCAL_CONFIG
-    ? expandHome(process.env.CLI_MESH_LOCAL_CONFIG)
+  const localPath = process.env.SIGNALBOX_LOCAL_CONFIG
+    ? expandHome(process.env.SIGNALBOX_LOCAL_CONFIG)
     : path.resolve(__dirname, '..', '..', 'config', 'local.json');
   try {
     return JSON.parse(fs.readFileSync(localPath, 'utf8').replace(/^\uFEFF/, ''));
@@ -36,9 +36,9 @@ function resolveExecutable(configured) {
 }
 
 const localConfig = loadLocalConfig();
-const executable = resolveExecutable(process.env.CLI_MESH_CLAUDE_BIN || localConfig.claude?.executable);
-const configDir = expandHome(process.env.CLI_MESH_CLAUDE_CONFIG_DIR || localConfig.claude?.config_dir || path.join(os.homedir(), '.claude'));
-const usageHelper = expandHome(process.env.CLI_MESH_CLAUDE_USAGE_HELPER || localConfig.claude?.usage_helper || null);
+const executable = resolveExecutable(process.env.SIGNALBOX_CLAUDE_BIN || localConfig.claude?.executable);
+const configDir = expandHome(process.env.SIGNALBOX_CLAUDE_CONFIG_DIR || localConfig.claude?.config_dir || path.join(os.homedir(), '.claude'));
+const usageHelper = expandHome(process.env.SIGNALBOX_CLAUDE_USAGE_HELPER || localConfig.claude?.usage_helper || null);
 const verifiedVersion = '2.1.336';
 
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -254,7 +254,7 @@ function main() {
     throw new Error('Confirm Usage credits and auto-reload are off in the Claude account before using --credits-off-confirmed.');
   }
 
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-mesh-claude-'));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'signalbox-claude-'));
   try {
     let cliVersion;
     try {

@@ -35,7 +35,7 @@
    - `--dry-run`：校验配置、输入格式与授权链，不占用实时并发槽，不调用外部 CLI。
    - `--check`：对已授权的外部节点执行只读版本、认证与标志位预检，不提交推理内容。
 2. **工作树隔离与越界检查**：
-   - `require_write: true` 时，`dispatch.cjs` 会从当前 Git 仓库 `HEAD` 创建独立的 detached worktree（路径由 `CLI_MESH_WORKTREE_ROOT` 或 `config/local.json` 的 `worktree_root` 指定）。
+   - `require_write: true` 时，`dispatch.cjs` 会从当前 Git 仓库 `HEAD` 创建独立的 detached worktree（路径由 `SIGNALBOX_WORKTREE_ROOT` 或 `config/local.json` 的 `worktree_root` 指定）。
    - 主控编辑完成后，必须运行 `node src/dispatch.cjs --finish <lease_token>` 释放租约并检查 `outside_scope`；若存在范围外修改，回执返回 `review_required` 与非零退出码。
 3. **二次证据验收**：
    - 外部模型返回的文本均视为不可信外部输入，主控须对照本地源码、Git diff 与实际测试结果完成验收后再决定是否集成。

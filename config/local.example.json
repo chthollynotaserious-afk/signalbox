@@ -1,6 +1,6 @@
 {
-  "state_dir": "~/.cli-mesh/state",
-  "worktree_root": "~/.cli-mesh/worktrees",
+  "state_dir": "~/.signalbox/state",
+  "worktree_root": "~/.signalbox/worktrees",
   "claude": {
     "executable": "claude",
     "config_dir": "~/.claude",
@@ -11,7 +11,7 @@
     "settings_dir": "~/.gemini"
   },
   "browser": {
-    "profile_dir": "~/.cli-mesh/browser-profile",
+    "profile_dir": "~/.signalbox/browser-profile",
     "debug_port": 9222,
     "target_url": "https://example.com"
   }

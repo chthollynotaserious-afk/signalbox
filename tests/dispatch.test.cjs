@@ -111,11 +111,11 @@ function run(root, args, body = request, extraEnv = {}) {
   return invoke(root, args, body, {
     env: {
       ...process.env,
-      CLI_MESH_STATE_DIR: path.join(root, 'state'),
-      CLI_MESH_WORKTREE_ROOT: path.join(root, 'trees'),
-      CLI_MESH_ROUTING_CONFIG: path.join(root, 'config', 'routing.json'),
-      CLI_MESH_LOCAL_CONFIG: path.join(root, 'config', 'local.json'),
-      CLI_MESH_AGY_SETTINGS_DIR: path.join(root, 'empty-settings'),
+      SIGNALBOX_STATE_DIR: path.join(root, 'state'),
+      SIGNALBOX_WORKTREE_ROOT: path.join(root, 'trees'),
+      SIGNALBOX_ROUTING_CONFIG: path.join(root, 'config', 'routing.json'),
+      SIGNALBOX_LOCAL_CONFIG: path.join(root, 'config', 'local.json'),
+      SIGNALBOX_AGY_SETTINGS_DIR: path.join(root, 'empty-settings'),
       ...extraEnv,
     },
   });
