@@ -67,7 +67,9 @@ signalbox/
 │   └── routing.example.json        # 通用路由链、超时与预算模式配置模板
 ├── docs/
 │   ├── COLLABORATION-GUIDE.example.md        # 多代理协作规范与验收手册模板（英文）
-│   └── COLLABORATION-GUIDE.example.zh-CN.md  # 同一模板的简体中文版
+│   ├── COLLABORATION-GUIDE.example.zh-CN.md  # 同一模板的简体中文版
+│   ├── USER-GUIDE.md                         # 终端使用指南（英文）
+│   └── USER-GUIDE.zh-CN.md                   # 同一指南的简体中文版
 ├── src/
 │   ├── dispatch.cjs                # 统一调度入口（并发槽、熔断、worktree 隔离）
 │   └── drivers/
@@ -84,6 +86,8 @@ signalbox/
 ---
 
 ## 快速上手
+
+第一次使用？请先读[使用指南](docs/USER-GUIDE.zh-CN.md)：它讲解请求、回执，以及节点被拒绝时该怎么办。
 
 ### 1. 环境要求
 

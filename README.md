@@ -69,7 +69,9 @@ signalbox/
 │   └── routing.example.json        # Template for generic routing chains, timeouts and budget modes
 ├── docs/
 │   ├── COLLABORATION-GUIDE.example.md        # Template for multi-agent collaboration and acceptance rules (English)
-│   └── COLLABORATION-GUIDE.example.zh-CN.md  # Same template in Simplified Chinese
+│   ├── COLLABORATION-GUIDE.example.zh-CN.md  # Same template in Simplified Chinese
+│   ├── USER-GUIDE.md                         # How to use signalbox from the terminal (English)
+│   └── USER-GUIDE.zh-CN.md                   # Same guide in Simplified Chinese
 ├── src/
 │   ├── dispatch.cjs                # Dispatch entry point (slots, circuit-breaking, worktree isolation)
 │   └── drivers/
@@ -86,6 +88,8 @@ signalbox/
 ---
 
 ## Quick start
+
+New to signalbox? Read the [User Guide](docs/USER-GUIDE.md) first: it explains the request, the receipt and what to do when a node is refused.
 
 ### 1. Requirements
 
