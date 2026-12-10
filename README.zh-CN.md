@@ -77,8 +77,10 @@ signalbox/
 │       └── claude-cli.cjs          # Claude Code CLI 封装驱动
 ├── tests/
 │   └── dispatch.test.cjs           # 完全离线的契约与隔离单元测试
+├── .gitattributes
 ├── .gitignore
 ├── LICENSE                         # MIT License
+├── package.json                    # 包清单，注册 `sigbox` 命令
 ├── README.md                       # English
 └── README.zh-CN.md                 # 简体中文
 ```
@@ -218,6 +220,18 @@ node --test tests/dispatch.test.cjs
 
 所有测试均在一次性临时目录中通过 mock 驱动运行，**不会**调用真实外部订阅 CLI，也**不会**消耗任何账号配额。
 
+### 6. 安装 `sigbox` 命令（可选）
+
+在本仓库的克隆目录中执行：
+
+```bash
+npm install -g .
+sigbox --dry-run --allow-agy < request.json
+```
+
+如果希望修改克隆目录后立即生效，改用 `npm link`。`sigbox` 与 `node src/dispatch.cjs` 是同一个程序，参数完全相同。包名为 `signalbox-cli`，因为 `signalbox` 在 npm 上已被占用；该包尚未发布。
+
+全局安装后，示例配置位于包目录内。请用 `SIGNALBOX_ROUTING_CONFIG` 与 `SIGNALBOX_LOCAL_CONFIG` 指向你自己的副本，而不要去改包目录里的文件。
 ---
 
 ## 免责声明与兼容边界（Disclaimer & Compatibility）

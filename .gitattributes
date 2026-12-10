@@ -1,0 +1,4 @@
+# Keep line endings stable so the shebang in src/dispatch.cjs works on Unix.
+*.cjs text eol=lf
+*.json text eol=lf
+*.md text eol=lf

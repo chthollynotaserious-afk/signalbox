@@ -79,8 +79,10 @@ signalbox/
 │       └── claude-cli.cjs          # Claude Code CLI wrapper driver
 ├── tests/
 │   └── dispatch.test.cjs           # Fully offline contract and isolation tests
+├── .gitattributes
 ├── .gitignore
 ├── LICENSE                         # MIT License
+├── package.json                    # Package manifest; registers the `sigbox` command
 ├── README.md                       # English
 └── README.zh-CN.md                 # 简体中文
 ```
@@ -220,6 +222,18 @@ node --test tests/dispatch.test.cjs
 
 All tests run in throwaway temporary directories against mock drivers. They do **not** call any real external subscription CLI and do **not** consume any account quota.
 
+### 6. Install the `sigbox` command (optional)
+
+From a clone of this repository:
+
+```bash
+npm install -g .
+sigbox --dry-run --allow-agy < request.json
+```
+
+Use `npm link` instead if you want edits to the clone to take effect immediately. `sigbox` is the same program as `node src/dispatch.cjs` and takes the same flags. The package name is `signalbox-cli` because `signalbox` is already taken on npm; it has not been published.
+
+A global install keeps the example configs inside the package directory, so point `SIGNALBOX_ROUTING_CONFIG` and `SIGNALBOX_LOCAL_CONFIG` at your own copies instead of editing files there.
 ---
 
 ## Disclaimer and compatibility

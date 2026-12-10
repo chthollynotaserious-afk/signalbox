@@ -1,0 +1,33 @@
+{
+  "name": "signalbox-cli",
+  "version": "0.1.0",
+  "description": "Local-first CLI router and scheduler that reuses your logged-in subscriptions with fail-closed billing guardrails.",
+  "license": "MIT",
+  "author": "chthollynotaserious-afk",
+  "homepage": "https://github.com/chthollynotaserious-afk/signalbox#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chthollynotaserious-afk/signalbox.git"
+  },
+  "bugs": {
+    "url": "https://github.com/chthollynotaserious-afk/signalbox/issues"
+  },
+  "keywords": ["cli", "router", "scheduler", "claude-code", "agent", "worktree", "local-first"],
+  "bin": {
+    "sigbox": "src/dispatch.cjs"
+  },
+  "files": [
+    "src/",
+    "config/*.example.json",
+    "docs/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/dispatch.test.cjs"
+  }
+}
