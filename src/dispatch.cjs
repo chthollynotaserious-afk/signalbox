@@ -8,6 +8,8 @@ const { spawn, spawnSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
 const { extractPatch, prescreenPatch, patchContractPrompt } = require('./patch.cjs');
 const wire = require('./wire.cjs');
+const { loadAliases, resolveToken } = require('./aliases.cjs');
+const contextAsm = require('./context.cjs');
 
 function expandHome(targetPath) {
   if (!targetPath || typeof targetPath !== 'string') return targetPath;
@@ -35,6 +37,7 @@ const caps = { codex: 2, claude: 1, agy: 1 };
 const state = expandHome(process.env.SIGNALBOX_STATE_DIR || localConfig.state_dir || path.join(os.homedir(), '.signalbox', 'state'));
 const treeRoot = expandHome(process.env.SIGNALBOX_WORKTREE_ROOT || localConfig.worktree_root || path.join(os.homedir(), '.signalbox', 'worktrees'));
 const artifactDir = expandHome(process.env.SIGNALBOX_ARTIFACT_DIR || localConfig.artifact_dir || path.join(os.homedir(), '.signalbox', 'artifacts'));
+const ledgerFile = expandHome(process.env.SIGNALBOX_STATE_LEDGER || localConfig.state_ledger || path.join(path.dirname(artifactDir), 'state.jsonl'));
 const routingFile = expandHome(process.env.SIGNALBOX_ROUTING_CONFIG || path.resolve(__dirname, '..', 'config', 'routing.json'));
 const customNodesFile = expandHome(process.env.SIGNALBOX_CUSTOM_NODES_CONFIG || localConfig.custom_nodes_config || path.resolve(__dirname, '..', 'config', 'nodes.custom.json'));
 
@@ -42,6 +45,9 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 const tokenPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
 const customNodeNamePattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const lanePattern = /^[a-z][a-z0-9_-]{0,31}$/;
+const rulesRoot = path.resolve(__dirname, '..');
+let aliasTable = null;
 
 function fail(reason) { throw new Error(reason); }
 function check(ok, reason) { if (!ok) fail(reason); }
@@ -282,20 +288,22 @@ function config() {
   return c;
 }
 
+function validRelPath(p) {
+  return typeof p === 'string' && p.length < 260 && p.split('/').every(part =>
+    part && !/[<>:"\\|?*\x00-\x1f]/.test(part) && !/[ .]$/.test(part) &&
+    !/^\.git(?:$|~)/i.test(part) && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part)
+  );
+}
+
 function validate(t, c) {
   check(t && typeof t === 'object' && typeof t.task_id === 'string' && idPattern.test(t.task_id), 'invalid_task_id');
   check(typeof t.intent === 'string' && Object.hasOwn(c.intents, t.intent), 'invalid_intent');
   check(typeof t.context_payload === 'string' && t.context_payload.trim() && Buffer.byteLength(t.context_payload) <= 512 * 1024, 'invalid_context');
   check(typeof t.require_write === 'boolean' && Array.isArray(t.allowed_paths) && t.allowed_paths.length <= 128, 'invalid_scope');
-  for (const p of t.allowed_paths) {
-    check(
-      typeof p === 'string' && p.length < 260 && p.split('/').every(part =>
-        part && !/[<>:"\\|?*\x00-\x1f]/.test(part) && !/[ .]$/.test(part) &&
-        !/^\.git(?:$|~)/i.test(part) && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part)
-      ),
-      'invalid_path'
-    );
-  }
+  for (const p of t.allowed_paths) check(validRelPath(p), 'invalid_path');
+  check(t.lane === undefined || (typeof t.lane === 'string' && lanePattern.test(t.lane)), 'invalid_lane');
+  check(t.director_note === undefined || (typeof t.director_note === 'string' && t.director_note.length <= 200 && !/[\x00-\x08\x0b-\x1f]/.test(t.director_note)), 'invalid_director_note');
+  check(t.target_files === undefined || (Array.isArray(t.target_files) && t.target_files.length <= 16 && t.target_files.every(validRelPath)), 'invalid_target_file');
   check(!t.require_write || t.allowed_paths.length > 0, 'empty_write_scope');
   check(t.deliver_patch === undefined || typeof t.deliver_patch === 'boolean', 'invalid_scope');
   // Patch delivery is the read-only way to get code out of an external node: it needs a scope
@@ -473,7 +481,7 @@ function verifyPatch(outputText, allowed) {
   }
 }
 
-function driver(node, c, input, probe, timeout, workdir = null) {
+function driver(node, c, input, probe, timeout, workdir = null, sel = null) {
   const isCustom = Boolean(c.custom_nodes && Object.hasOwn(c.custom_nodes, node));
   const isClaude = node === 'claude';
   const file = path.join('drivers', isCustom ? 'generic-cli.cjs' : (isClaude ? 'claude-cli.cjs' : 'agy-cli.cjs'));
@@ -488,7 +496,7 @@ function driver(node, c, input, probe, timeout, workdir = null) {
     if (probe) args.push('--check');
     else args.push('--credits-off-confirmed');
   } else {
-    ({ model, effort } = c.nodes[node]);
+    ({ model, effort } = sel ?? c.nodes[node]);
     args = [path.join(__dirname, file), '--model', model, '--effort', effort];
     args.push('--dispatch-timeout-ms', String(timeout));
     override = c.nodes.agy.manual_quota_override_until;
@@ -610,6 +618,45 @@ function receipt(status, node_used, fallback_triggered, exit_reason, output = nu
   return { status, node_used, fallback_triggered, exit_reason, output, artifacts };
 }
 
+function staticContext(t) {
+  return { rules: contextAsm.loadRules(rulesRoot), targets: contextAsm.loadTargets(process.cwd(), t.target_files) };
+}
+
+// Prefix (subagent policy, rules, target files) never depends on the task; the tail does.
+function buildPrompt(st, c, tail) {
+  return applySubagentPolicy(contextAsm.assemble({ rules: st.rules, targets: st.targets, tail }), c.subagent_policy);
+}
+
+function writeArtifactFile(name, text) {
+  fs.mkdirSync(artifactDir, { recursive: true });
+  const file = path.join(artifactDir, name);
+  const temp = file + '.' + randomUUID();
+  fs.writeFileSync(temp, text, { flag: 'wx', mode: 0o600 });
+  fs.renameSync(temp, file);
+  return file;
+}
+
+// Claim-check: the heavy output lives in <artifact_dir>/<task_id>.md and the receipt carries
+// the pointer. Literature/storyboard lanes may also keep a <=200-char <task_id>.meta.json.
+function claimCheck(taskId, text, lane, note) {
+  const file = writeArtifactFile(`${taskId}.md`, text + '\n');
+  if (note && wire.HYBRID_LANES.includes(lane)) {
+    let n = note;
+    let json = JSON.stringify({ lane, note: n });
+    while (json.length > 200 && n) {
+      n = n.slice(0, Math.max(0, n.length - (json.length - 200)));
+      json = JSON.stringify({ lane, note: n });
+    }
+    writeArtifactFile(`${taskId}.meta.json`, json);
+  }
+  return file;
+}
+
+function appendLedger(row) {
+  fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+  fs.appendFileSync(ledgerFile, JSON.stringify(row) + '\n');
+}
+
 async function route(t, c, opts, decisions) {
   const conserve = c.budget_mode === 'conserve_codex' && ['code_implement', 'deep_analysis'].includes(t.intent);
   if (conserve && t.require_write) return receipt('split_required', null, false, 'delegate_readonly_patch_first');
@@ -617,11 +664,16 @@ async function route(t, c, opts, decisions) {
     const rate = await locked(() => consumeHourlyRateLimit(c.orchestrator_rate_limit));
     if (!rate.allowed) return receipt('quota_guard_tripped', null, false, 'orchestrator_rate_limit_exceeded');
   }
-  const chain = [...c.intents[t.intent]];
-  if (conserve && !chain.includes('agy')) chain.splice(-1, 0, 'agy');
+  const spec = opts.$spec ?? null;
+  const side = opts.$side ?? { note: null, warnings: [] };
+  const chain = spec ? [spec.driver] : [...c.intents[t.intent]];
+  if (!spec && conserve && !chain.includes('agy')) chain.splice(-1, 0, 'agy');
+  const wired = !opts.check && !opts['raw-output'] && !t.deliver_patch;
+  let staticCtx = null;
   for (const [i, node] of chain.entries()) {
     const step = { node };
     decisions.push(step);
+    const sel = spec?.alias ? { model: spec.model, effort: spec.effort } : null;
     const isCustom = Boolean(c.custom_nodes && Object.hasOwn(c.custom_nodes, node));
     if (node === 'codex' && conserve && !opts.check) { step.reason = 'codex_budget_reserved'; continue; }
     if (node !== 'codex') {
@@ -640,6 +692,7 @@ async function route(t, c, opts, decisions) {
       step.reason = 'local_controller_available';
       return receipt('checked', node, i > 0, step.reason);
     }
+    if (node !== 'codex' && !opts.check) staticCtx ??= staticContext(t);
     const lease = await locked(() => acquire(node, t, c));
     if (lease.reason) { step.reason = lease.reason; continue; }
     if (lease.reclaimed) step.stale_lease_reclaimed = lease.reclaimed;
@@ -650,7 +703,7 @@ async function route(t, c, opts, decisions) {
         const artifacts = tree ? [diff(tree, t.allowed_paths)] : [];
         await locked(() => atomic(lease.file, { ...lease.data, handoff: true, handoff_at: Date.now(), tree, allowed_paths: t.allowed_paths }));
         step.reason = 'controller_handoff';
-        return receipt('handoff_required', node, i > 0, step.reason, { lease_token: lease.data.token }, artifacts);
+        return receipt('handoff_required', node, i > 0, step.reason, { lease_token: lease.data.token, ...(sel ?? {}) }, artifacts);
       } catch (e) {
         await locked(() => release(lease));
         step.reason = 'handoff_failed';
@@ -658,7 +711,10 @@ async function route(t, c, opts, decisions) {
       }
     }
     const body = t.deliver_patch ? patchContractPrompt(t.allowed_paths) + '\n\n' + t.context_payload : t.context_payload;
-    const payload = opts.check ? '' : applySubagentPolicy(body, c.subagent_policy);
+    const prompt = attempt => buildPrompt(staticCtx, c, {
+      pointer: null, note: t.director_note ?? null, order: body,
+      contract: wired ? (attempt === 0 ? wire.wireContractPrompt(1, false, opts.lane) : wire.retryPrompt(1, false, '', opts.lane)) : '',
+    });
     const timeoutMs = Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity);
     let customTree = null;
     let mainBefore = null;
@@ -673,9 +729,14 @@ async function route(t, c, opts, decisions) {
         continue;
       }
     }
-    let result;
+    let result, g = null;
     try {
-      result = await driver(node, c, payload, opts.check, timeoutMs, customTree ? customTree.worktree : null);
+      if (wired) {
+        g = await wire.gate(attempt => driver(node, c, prompt(attempt), false, timeoutMs, customTree ? customTree.worktree : null, sel), 1, { lane: opts.lane });
+        result = g.result;
+      } else {
+        result = await driver(node, c, opts.check ? '' : prompt(0), opts.check, timeoutMs, customTree ? customTree.worktree : null, sel);
+      }
     } finally {
       if (customTree) removeTree(customTree.worktree);
     }
@@ -698,6 +759,17 @@ async function route(t, c, opts, decisions) {
     });
     // Never fall back to another node after one may have modified the main checkout.
     if (result.reason === 'main_repo_modified') return receipt('failed', node, i > 0, 'main_repo_modified');
+    if (g) {
+      step.attempts = g.attempts;
+      // Fail closed: a reply that is still not a wire line after the one retry is never passed on.
+      if (!g.ok && g.kind === 'wire') { step.reason = 'wire_gate'; return receipt('failed', node, i > 0, 'wire_gate', g.block); }
+      if (g.ok) {
+        side.note = g.wire.note || null;
+        side.warnings.push(...g.wire.warnings);
+        if (g.wire.status !== 'OK') { step.reason = 'step_' + g.wire.status.toLowerCase(); return receipt('failed', node, i > 0, step.reason, g.wire.line); }
+        result = { ...result, output: g.wire.line };
+      }
+    }
     if (!result.reason && !opts.check && t.deliver_patch) {
       const artifact = verifyPatch(result.output, t.allowed_paths);
       step.patch = { valid: artifact.valid, reason: artifact.reason ?? null, files: artifact.files?.length ?? 0 };
@@ -723,17 +795,13 @@ function parsePipeline(cliValue, taskValue) {
   }
   const list = fromCli ?? taskValue;
   if (list === undefined) return null;
-  check(list.length >= 2 && list.length <= MAX_PIPELINE && list.every(n => typeof n === 'string' && PIPELINE_NODES.includes(n)), 'invalid_pipeline');
+  const hop = n => { try { return PIPELINE_NODES.includes(resolveToken(n, aliasTable).driver); } catch { return false; } };
+  check(list.length >= 2 && list.length <= MAX_PIPELINE && list.every(hop), 'invalid_pipeline');
   return list;
 }
 
 function writeRelayArtifact(taskId, n, line) {
-  fs.mkdirSync(artifactDir, { recursive: true });
-  const file = path.join(artifactDir, `${taskId}_step${n}.md`);
-  const temp = file + '.' + randomUUID();
-  fs.writeFileSync(temp, line + '\n', { flag: 'wx', mode: 0o600 });
-  fs.renameSync(temp, file);
-  return file;
+  return writeArtifactFile(`${taskId}_step${n}.md`, line + '\n');
 }
 
 async function runChain(t, c, opts, decisions, pipeline) {
@@ -741,13 +809,15 @@ async function runChain(t, c, opts, decisions, pipeline) {
   const aborted = (node, n, reason, output, artifacts, failed) =>
     ({ ...receipt('chain_aborted', node, false, reason, output, artifacts), failed_step: { step: n, node, ...failed } });
   // Authorize every hop before the first one runs, so a refused hop never leaves a half-run chain.
-  for (const [idx, node] of pipeline.entries()) {
+  const specs = pipeline.map(token => resolveToken(token, aliasTable));
+  const side = opts.$side ?? { note: null, warnings: [] };
+  for (const [idx, { driver: node }] of specs.entries()) {
     if (!opts['allow-' + node]) return aborted(node, idx + 1, 'recipient_not_authorized', null, [], { status: null, wire: null });
     if (node === 'claude' && !opts['credits-off-confirmed']) return aborted(node, idx + 1, 'billing_unconfirmed', null, [], { status: null, wire: null });
   }
   if (opts['dry-run']) {
-    decisions.push(...pipeline.map((node, idx) => ({ node, step: idx + 1, reason: 'simulated' })));
-    return receipt('dry_run', pipeline[0], false, 'simulated', null, [{ type: 'relay_plan', pipeline }]);
+    decisions.push(...specs.map((spec, idx) => ({ node: spec.driver, step: idx + 1, reason: 'simulated' })));
+    return receipt('dry_run', specs[0].driver, false, 'simulated', null, [{ type: 'relay_plan', pipeline }]);
   }
   if (c.orchestrator_rate_limit.enabled) {
     const rate = await locked(() => consumeHourlyRateLimit(c.orchestrator_rate_limit));
@@ -755,9 +825,13 @@ async function runChain(t, c, opts, decisions, pipeline) {
   }
   const timeoutMs = Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity);
   const artifacts = [];
-  let context = t.context_payload;
+  const staticCtx = staticContext(t);
+  let pointer = null;
+  let note = t.director_note ?? null;
   let lastWire = null;
-  for (const [idx, node] of pipeline.entries()) {
+  for (const [idx, spec] of specs.entries()) {
+    const node = spec.driver;
+    const sel = spec.alias ? { model: spec.model, effort: spec.effort } : null;
     const n = idx + 1;
     const hasArtifact = n > 1;
     const step = { node, step: n };
@@ -767,10 +841,10 @@ async function runChain(t, c, opts, decisions, pipeline) {
     if (lease.reclaimed) step.stale_lease_reclaimed = lease.reclaimed;
     let g;
     try {
-      g = await wire.gate(attempt => {
-        const body = attempt === 0 ? wire.wireContractPrompt(n, hasArtifact) + '\n\n' + context : wire.retryPrompt(n, hasArtifact, context);
-        return driver(node, c, applySubagentPolicy(body, c.subagent_policy), false, timeoutMs);
-      }, n);
+      g = await wire.gate(attempt => driver(node, c, buildPrompt(staticCtx, c, {
+        pointer, note, order: pointer ?? t.context_payload,
+        contract: attempt === 0 ? wire.wireContractPrompt(n, hasArtifact, opts.lane) : wire.retryPrompt(n, hasArtifact, '', opts.lane),
+      }), false, timeoutMs, null, sel), n, { lane: opts.lane });
     } finally {
       // The lease is always released (or quarantined), including when the driver call throws.
       const result = g?.result ?? { reason: 'driver_failed', quarantine: false };
@@ -796,6 +870,7 @@ async function runChain(t, c, opts, decisions, pipeline) {
       return aborted(node, n, 'wire_gate', g.result.output, artifacts, { status: wire.INVALID_WIRE_FORMAT, wire: g.block });
     }
     lastWire = g.wire;
+    if (g.wire.warnings.length) { step.warnings = g.wire.warnings; side.warnings.push(...g.wire.warnings); }
     if (g.wire.status !== 'OK') {
       step.reason = 'step_' + g.wire.status.toLowerCase();
       return aborted(node, n, step.reason, g.wire.line, artifacts, { status: g.wire.status, wire: g.wire.line });
@@ -803,7 +878,9 @@ async function runChain(t, c, opts, decisions, pipeline) {
     step.reason = 'completed';
     const file = writeRelayArtifact(t.task_id, n, g.wire.line);
     artifacts.push({ type: 'relay', step: n, node, path: file, wire: g.wire.line });
-    context = file;
+    pointer = file;
+    note = g.wire.note || null;
+    side.note = note;
   }
   return receipt('completed', pipeline.at(-1), false, 'completed', lastWire.line, artifacts);
 }
@@ -840,9 +917,10 @@ async function stdin() {
 
 async function main() {
   const start = Date.now(), decisions = [];
-  let task_id = null, intent = null, subagent_guard = null, result;
+  let task_id = null, intent = null, subagent_guard = null, result, lane = null, o = {};
+  const side = { note: null, warnings: [] };
   try {
-    const { values: o } = parseArgs({
+    ({ values: o } = parseArgs({
       options: {
         'allow-claude': { type: 'boolean' },
         'credits-off-confirmed': { type: 'boolean' },
@@ -855,9 +933,13 @@ async function main() {
         check: { type: 'boolean' },
         'dry-run': { type: 'boolean' },
         finish: { type: 'string' },
+        node: { type: 'string' },
+        lane: { type: 'string' },
+        'raw-output': { type: 'boolean' },
       },
-    });
+    }));
     check(!(o['json-stdin'] && o.finish !== undefined), 'invalid_flags');
+    check(o.node === undefined || o.finish === undefined, 'invalid_flags');
     if (o['timeout-ms'] !== undefined) {
       o['timeout-ms'] = Number(o['timeout-ms']);
       check(Number.isSafeInteger(o['timeout-ms']) && o['timeout-ms'] > 0, 'invalid_timeout');
@@ -865,11 +947,19 @@ async function main() {
     if (o.finish !== undefined) result = await finish(o.finish);
     else {
       const c = config();
+      aliasTable = loadAliases();
       subagent_guard = subagentGuardLabel(c.subagent_policy);
       const t = await stdin();
       validate(t, c);
+      check(o.lane === undefined || (lanePattern.test(o.lane) && (t.lane === undefined || t.lane === o.lane)), 'invalid_lane');
+      lane = o.lane ?? t.lane ?? null;
+      o.lane = lane;
       task_id = t.task_id; intent = t.intent;
       const pipeline = parsePipeline(o.chain, t?.pipeline);
+      // A relay needs every hop's status, so it cannot run raw; --node picks a single node.
+      check(!(pipeline && (o.node !== undefined || o['raw-output'])), 'invalid_flags');
+      if (o.node !== undefined) o.$spec = resolveToken(o.node, aliasTable, n => isKnownNode(n, c));
+      o.$side = side;
       result = pipeline ? await runChain(t, c, o, decisions, pipeline) : await route(t, c, o, decisions);
     }
   } catch (e) {
@@ -877,7 +967,21 @@ async function main() {
     result = receipt('failed', null, decisions.length > 1, reason);
   }
   const code = ['checked', 'completed', 'dry_run', 'handoff_required', 'released'].includes(result.status) ? 0 : 1;
+  const executed = task_id !== null && !o['dry-run'] && !o.check && o.finish === undefined;
+  if (side.warnings.length) result.warnings = side.warnings;
+  if (executed && result.status === 'completed' && typeof result.output === 'string') {
+    try { result.artifact_ptr = claimCheck(task_id, result.output, lane, side.note); }
+    catch { result.artifact_error = 'artifact_write_failed'; }
+  }
   const timestamp = new Date().toISOString();
+  if (executed) {
+    try {
+      appendLedger({
+        timestamp, task_id, node: result.node_used, lane, status: result.status,
+        artifact_ptr: result.artifact_ptr ?? null, duration_ms: Date.now() - start,
+      });
+    } catch { result.ledger_error = 'ledger_write_failed'; }
+  }
   const row = {
     timestamp, task_id, intent, decisions, fallback_triggered: result.fallback_triggered,
     duration_ms: Date.now() - start, exit_code: code, status: result.status, exit_reason: result.exit_reason,
