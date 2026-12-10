@@ -2,129 +2,135 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> Local-first CLI router and scheduler that reuses your logged-in subscriptions with fail-closed billing guardrails.
+> *Every track is already laid. Every switch is interlocked.*
 
-A zero-dependency local multi-agent CLI dispatcher.
+A zero-dependency, local-first CLI dispatcher that routes work across the first-party subscription CLIs you are already signed into—no metered cloud API gateway, no third-party runtime, and no path left open to silent overage billing.
 
-A signal box does not drive trains. It decides which route may be opened and which stretch of track is occupied right now, and it holds the signal at red whenever the facts are unclear. signalbox does the same for local CLIs: it schedules tasks onto first-party subscription CLIs you are already logged in to (Claude Code, Antigravity / AGY CLI, and controllers such as Codex), interlocks slots across processes, and keeps every path that could incur extra charges closed.
-
-Concretely, it provides a **hard lock against extra billing**, **cross-process concurrency slots (`2+1+1`)**, **node circuit-breaking with cooldown**, **Git worktree write isolation**, and a **second-evidence acceptance loop on the controller side**.
+A railway signal box does not drive trains. It governs occupancy, throws points in fixed sequence, and holds the aspect at red whenever the state of the line is unverified. `signalbox` applies the same mechanical interlocking to local agent processes: your controller pipes one UTF-8 JSON request on `stdin`, and `signalbox` dispatches it onto logged-in first-party CLIs (`claude`, `agy`, and a local controller such as Codex), enforcing cross-process concurrency, worktree write isolation, and fail-closed billing locks before returning one JSON receipt on `stdout`.
 
 ---
 
-## Core concepts
+## Why signalbox
 
-The names below are metaphors for existing mechanisms. They introduce no new behavior.
+`signalbox` operates strictly at the local OS process layer with zero third-party dependencies—pure Node.js built-ins (`node:fs`, `node:os`, `node:path`, `node:crypto`, `node:child_process`, `node:util`) and no `npm install`. It exists for deterministic routing and billing containment over existing subscriptions, not to replicate the tools around it:
 
-| Metaphor | Mechanism | Where |
-| --- | --- | --- |
-| **The Tablet** | Cross-process slot lock: an atomic directory lock (`.state-lock`) and lease files (`leases/`). Only the holder of a lease may enter the section. | `src/dispatch.cjs` |
-| **The Siding** | Write tasks (`require_write: true`) run in a separate Git detached worktree, leaving the main line untouched. On `--finish`, changes are checked against `allowed_paths`; anything outside is flagged `review_required`. | `src/dispatch.cjs` |
-| **Deadman's Handle** | The fail-closed billing lock: if the run cannot be confirmed as a first-party subscription, or credits-off has not been explicitly confirmed, the child process is never started. | `src/drivers/claude-cli.cjs`, `src/drivers/agy-cli.cjs` |
-| **Red Aspect** | Circuit-breaking cooldown: after a node error or rate limit, state is written to `node-health.json`; during the cooldown the node shows red and requests fall back along the chain. | `src/dispatch.cjs` |
+- **Not an API gateway (e.g., LiteLLM).** Gateways proxy HTTP calls behind metered API keys across cloud endpoints. `signalbox` consumes no API keys and routes through no billing proxy; it spawns local OS subprocesses against first-party CLI sessions already authenticated on the machine.
+- **Not a multi-agent SDK (e.g., CrewAI, LangGraph).** Orchestration frameworks assemble in-process agent graphs, memory layers, and prompt chains inside heavy dependency trees. `signalbox` exposes a single `stdin`/`stdout` JSON boundary and leaves planning, prompting, and second-evidence acceptance to your local controller.
+- **Not an interactive tmux wrapper (e.g., claude-squad).** Terminal multiplexers arrange live human-operated CLI panes. `signalbox` is non-interactive and deterministic: built for programmatic routing, cross-process slot locking, detached worktree isolation, and fail-closed cost guardrails.
 
 ---
 
-## Features
+## The Interlocking
 
-- **Zero third-party dependencies**: built only on Node.js built-in modules (`node:fs`, `node:child_process`, `node:util`, `node:crypto`). No `npm install` needed.
-- **Fail-closed billing guard**:
-  - **Claude driver (`src/drivers/claude-cli.cjs`)**: requires a first-party `claude.ai` Pro login, detects and rejects third-party proxy, API key, or gateway configuration, and blocks before the child process starts unless `--credits-off-confirmed` is passed explicitly.
-  - **AGY driver (`src/drivers/agy-cli.cjs`)**: generates a strict temporary session config on every run, hard-coding `useG1Credits: false` and `toolPermission: "strict"`, so it cannot fall back to paid credits.
-- **Cross-process concurrency control and circuit-breaking**: an atomic directory lock (`.state-lock`) and lease files (`leases/`) enforce the limits `codex: 2`, `claude: 1`, `agy: 1` across processes. On node errors or rate limits, `node-health.json` is written, the node enters cooldown, and requests fall back along the chain.
-- **Git worktree write isolation and out-of-scope audit**: write tasks (`require_write: true`) always run in a separate detached worktree. On releasing the lease (`--finish <lease_token>`), changes are compared with `allowed_paths`, and any out-of-scope modification is flagged `review_required` immediately.
-- **Process-tree cleanup on timeout**: `taskkill /T /F` on Windows and `SIGKILL` on Unix terminate the timed-out process tree, so no zombie keeps consuming subscription quota.
+Every safeguard in `signalbox` is enforced as an OS-level lock, config assertion, or Git boundary before a child process is allowed to run.
+
+### The Tablet — cross-process slot locking (`2+1+1`)
+On a single-line railway, no train enters a section without holding the physical tablet for that block. In `src/dispatch.cjs`, an atomic directory lock (`.state-lock`) and lease files under `~/.signalbox/state/leases/` enforce fixed cross-process concurrency caps: `codex: 2`, `claude: 1`, `agy: 1`. Only the holder of a live lease enters a node; when every slot is occupied, the request falls back down the intent's routing chain.
+
+### Deadman's Handle — fail-closed billing guardrails
+A deadman's handle cuts power the instant deliberate operator confirmation is absent. Whenever first-party subscription routing cannot be proved, `signalbox` refuses to spawn:
+
+- **`src/drivers/claude-cli.cjs`**: verifies a first-party `claude.ai` Pro session via `auth status --json`, rejects API keys, injected auth tokens, third-party proxies, gateways, cloud providers, and managed policy overrides, pins safe-mode environment variables (`DISABLE_EXTRA_USAGE_COMMAND=1`, `CLAUDE_CODE_MAX_RETRIES=0`), strips tools to read-only while redacting credentials in output, and blocks before spawning unless `--credits-off-confirmed` is passed explicitly.
+- **`src/drivers/agy-cli.cjs`**: rejects explicit cloud-provider or Google Cloud project configuration, verifies `/usage` subscription quota before inference, and writes an ephemeral per-run session config hard-coding `useG1Credits: false`, `toolPermission: "strict"`, and `allowNonWorkspaceAccess: false` so a run cannot fall back to paid credits.
+
+### The Siding — detached worktree isolation and scope audit
+The main line is never edited in place while a switch is open. External nodes (`claude`, `agy`) are strictly read-only. Any request with `require_write: true` is shunted off external nodes and handed back to the local controller inside a fresh Git detached worktree under `~/.signalbox/worktrees`. After marshaling and testing edits on the siding, the controller releases the lease with `--finish <lease_token>`. `signalbox` compares every changed and untracked file against `allowed_paths`; any modification outside scope trips `review_required` before anything joins the main line.
+
+### Red Aspect — persistent cooldown and process-tree cleanup
+When a node fails, hits a rate limit, or stalls past its deadline, the block drops to red. `src/dispatch.cjs` atomically records the outage window in `~/.signalbox/state/node-health.json`; during `cooldown_ms`, traffic bypasses the node and falls back along the chain. On timeout or oversized output, `signalbox` terminates the entire child process tree—`taskkill /T /F` on Windows, `SIGKILL` on Unix—so no orphaned process lingers to drain subscription quota. If tree termination cannot be verified, the lease stays quarantined and the node remains at red.
+
+Every dispatch appends an audit record to `~/.signalbox/state/traces/YYYY-MM-DD.jsonl`. Any patch or conclusion returned by an external node remains unverified input until the local controller completes second-evidence acceptance against the source tree and real tests.
 
 ---
 
-## Architecture
+## Topology and Layout
 
 ```text
-+--------------------+      JSON (stdin)      +-----------------------------+
-|  Local Controller  | ---------------------> |      src/dispatch.cjs       |
-|  (e.g. Codex CLI)  | <--------------------- |  - validate config/request  |
-+--------------------+     Receipt (stdout)   |  - cross-process lease      |
-         |                                    |    lock (2+1+1)             |
-         | require_write: true                |  - cooldown and fallback    |
-         v                                    +--------------+--------------+
-+--------------------+                                       |
-|  Detached Worktree |                        +--------------+--------------+
-|  (--finish audit)  |                        |                             |
-+--------------------+                        v                             v
-                                +--------------------------+  +--------------------------+
-                                | drivers/claude-cli       |  | drivers/agy-cli          |
-                                | - first-party Pro check  |  | - useG1Credits: false    |
-                                | - credits-off hard lock  |  | - /usage quota pre-check |
-                                | - redaction, read-only   |  | - strict permission      |
-                                |   tool restrictions      |  |   isolation              |
-                                +--------------------------+  +--------------------------+
++--------------------+      JSON (stdin)      +-----------------------------------+
+|  Local Controller  | ---------------------> |    src/dispatch.cjs  (sigbox)     |
+|  (e.g. Codex CLI)  | <--------------------- |  - config & path-scope validation |
++--------------------+     Receipt (stdout)   |  - The Tablet: lease lock (2+1+1) |
+         |                                    |  - Red Aspect: cooldown, fallback |
+         | require_write: true                |    & process-tree cleanup         |
+         v                                    +-----------------+-----------------+
++--------------------+                                          |
+|     The Siding     |                         +----------------+----------------+
+| Detached Worktree  |                         |                                 |
+|  (--finish audit)  |                         v                                 v
++--------------------+           +----------------------------+   +----------------------------+
+                                 | drivers/claude-cli.cjs     |   | drivers/agy-cli.cjs        |
+                                 | - first-party Pro check    |   | - useG1Credits: false      |
+                                 | - Deadman's Handle         |   | - /usage quota pre-check   |
+                                 |   (--credits-off-confirmed)|   | - strict tool & workspace  |
+                                 | - redaction & read-only    |   |   isolation                |
+                                 +----------------------------+   +----------------------------+
 ```
 
-### Directory layout
+### Repository layout
 
 ```text
 signalbox/
 ├── config/
-│   ├── local.example.json          # Template for local paths and browser placeholders
-│   └── routing.example.json        # Template for generic routing chains, timeouts and budget modes
+│   ├── local.example.json                    # Template for local executable paths and runtime dirs
+│   └── routing.example.json                  # Template for routing chains, timeouts, and budget modes
 ├── docs/
-│   ├── COLLABORATION-GUIDE.example.md        # Template for multi-agent collaboration and acceptance rules (English)
+│   ├── COLLABORATION-GUIDE.example.md        # Multi-agent collaboration and acceptance rules (English)
 │   ├── COLLABORATION-GUIDE.example.zh-CN.md  # Same template in Simplified Chinese
-│   ├── USER-GUIDE.md                         # How to use signalbox from the terminal (English)
+│   ├── USER-GUIDE.md                         # Terminal operations guide (English)
 │   └── USER-GUIDE.zh-CN.md                   # Same guide in Simplified Chinese
 ├── src/
-│   ├── dispatch.cjs                # Dispatch entry point (slots, circuit-breaking, worktree isolation)
+│   ├── dispatch.cjs                          # Entry point (leases, cooldown, worktree isolation, traces)
 │   └── drivers/
-│       ├── agy-cli.cjs             # AGY CLI wrapper driver
-│       └── claude-cli.cjs          # Claude Code CLI wrapper driver
+│       ├── agy-cli.cjs                       # AGY CLI driver (ephemeral strict config, quota pre-check)
+│       └── claude-cli.cjs                    # Claude Code CLI driver (first-party Pro check, redaction)
 ├── tests/
-│   └── dispatch.test.cjs           # Fully offline contract and isolation tests
+│   └── dispatch.test.cjs                     # Fully offline contract and isolation test suite
 ├── .gitattributes
 ├── .gitignore
-├── LICENSE                         # MIT License
-├── package.json                    # Package manifest; registers the `sigbox` command
-├── README.md                       # English
-└── README.zh-CN.md                 # 简体中文
+├── LICENSE                                   # MIT License
+├── package.json                              # Package manifest (`signalbox-cli`); registers `sigbox`
+├── README.md                                 # English
+└── README.zh-CN.md                           # 简体中文
 ```
 
 ---
 
-## Quick start
+## Quick Start
 
-New to signalbox? Read the [User Guide](docs/USER-GUIDE.md) first: it explains the request, the receipt and what to do when a node is refused.
+New to `signalbox`? Start with the [User Guide](docs/USER-GUIDE.md) for the request contract, receipts, and refusal reasons, or read the [Collaboration Guide](docs/COLLABORATION-GUIDE.example.md) for controller-side acceptance rules.
 
 ### 1. Requirements
 
-- **Node.js**: `>= 20.0.0` (for `node --test` and `node:util` `parseArgs`)
-- **Git**: used for detached worktree isolation of write tasks and for diff-scope auditing
-- Subscription CLIs already logged in locally with a first-party account (enable as needed): `claude` / `agy`
+- **Node.js**: `>= 20.0.0` (uses `node --test` and `node:util` `parseArgs`)
+- **Git**: used for detached worktree isolation and scope-diff auditing
+- **First-party subscription CLIs** already logged in locally (enable only the nodes you use): `claude` / `agy`
 
-### 2. Copy the config files
+### 2. Initialize configuration
 
 ```bash
 cp config/routing.example.json config/routing.json
 cp config/local.example.json config/local.json
 ```
 
-> `config/routing.json` and `config/local.json` are listed in `.gitignore`, so they will not be committed by accident.
+> `config/routing.json` and `config/local.json` are listed in `.gitignore` and will not be committed accidentally.
 
-Edit the executable paths or cache directories in `config/local.json` as needed, or override them with environment variables:
+Runtime state, leases, health records, traces, and worktrees default to `~/.signalbox/`. Edit `config/local.json` or override any path through environment variables:
 
 | Variable | Description | Default |
 | --- | --- | --- |
-| `SIGNALBOX_ROUTING_CONFIG` | Path to the routing config file | `<repo>/config/routing.json` |
-| `SIGNALBOX_LOCAL_CONFIG` | Path to the local paths config file | `<repo>/config/local.json` |
-| `SIGNALBOX_STATE_DIR` | Directory for leases, health state and trace logs | `~/.signalbox/state` |
+| `SIGNALBOX_ROUTING_CONFIG` | Path to the routing configuration file | `<repo>/config/routing.json` |
+| `SIGNALBOX_LOCAL_CONFIG` | Path to the local paths configuration file | `<repo>/config/local.json` |
+| `SIGNALBOX_STATE_DIR` | Directory for leases, health state, and trace logs | `~/.signalbox/state` |
 | `SIGNALBOX_WORKTREE_ROOT` | Root directory for write-task detached worktrees | `~/.signalbox/worktrees` |
-| `SIGNALBOX_CLAUDE_BIN` | Claude CLI executable or command name | `claude` (or the default local install path) |
-| `SIGNALBOX_CLAUDE_CONFIG_DIR` | Claude config directory | `~/.claude` |
+| `SIGNALBOX_CLAUDE_BIN` | Claude CLI executable or command name | `claude` (or default local install path) |
+| `SIGNALBOX_CLAUDE_CONFIG_DIR` | Claude configuration directory | `~/.claude` |
 | `SIGNALBOX_CLAUDE_USAGE_HELPER` | Optional standalone script that parses the `/usage` panel | `null` |
-| `SIGNALBOX_AGY_BIN` | AGY CLI executable or command name | `agy` (or the default local install path) |
+| `SIGNALBOX_AGY_BIN` | AGY CLI executable or command name | `agy` (or default local install path) |
 | `SIGNALBOX_AGY_SETTINGS_DIR` | AGY settings directory | `~/.gemini` |
 
-### 3. Standard request and invocation examples
+### 3. Standard request and invocation
 
-The request body is passed to `src/dispatch.cjs` as UTF-8 `stdin`:
+Pipe a UTF-8 JSON request to `src/dispatch.cjs` (or `sigbox`) on `stdin`:
 
 ```json
 {
@@ -139,17 +145,17 @@ The request body is passed to `src/dispatch.cjs` as UTF-8 `stdin`:
 #### Bash / macOS / Linux
 
 ```bash
-# 1. Dry run (validates config, routing chain and input shape; calls no external CLI)
+# 1. Dry run (validates config, routing chain, and payload shape; calls no external CLI)
 cat <<'EOF' | node src/dispatch.cjs --dry-run --allow-claude --credits-off-confirmed
 {"task_id":"review-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"Review this snippet","require_write":false}
 EOF
 
-# 2. Pre-check (--check verifies authentication and argument compatibility; sends no inference content)
+# 2. Pre-check (--check verifies auth, CLI version, and flags; sends no inference content)
 cat <<'EOF' | node src/dispatch.cjs --check --allow-claude --allow-agy
 {"task_id":"check-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"check","require_write":false}
 EOF
 
-# 3. Real dispatch (target nodes and credits-off confirmation must be authorized explicitly)
+# 3. Live dispatch (target nodes and credits-off confirmation must be authorized explicitly)
 cat <<'EOF' | node src/dispatch.cjs --allow-claude --credits-off-confirmed --allow-agy
 {"task_id":"review-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"Review the given source snippet","require_write":false}
 EOF
@@ -186,7 +192,7 @@ $request | node .\src\dispatch.cjs --allow-claude --credits-off-confirmed --allo
 }
 ```
 
-**Write-task handoff and release (`handoff_required` -> `--finish`):**
+**Write-task siding handoff (`handoff_required` -> `--finish`):**
 
 ```json
 {
@@ -208,11 +214,13 @@ $request | node .\src\dispatch.cjs --allow-claude --credits-off-confirmed --allo
 }
 ```
 
-After the controller has made its edits in the worktree and accepted them, release the lease and audit the change scope with:
+Once the local controller finishes editing and verifying inside the detached worktree, release the lease and run the scope audit:
 
 ```bash
 node src/dispatch.cjs --finish 550e8400-e29b-41d4-a716-446655440000
 ```
+
+`--finish` returns `released` when every changed and untracked path stays within `allowed_paths`, or `review_required` (`exit_reason: "outside_scope"`) if any edit crosses the boundary.
 
 ### 5. Run the offline tests
 
@@ -220,38 +228,38 @@ node src/dispatch.cjs --finish 550e8400-e29b-41d4-a716-446655440000
 node --test tests/dispatch.test.cjs
 ```
 
-All tests run in throwaway temporary directories against mock drivers. They do **not** call any real external subscription CLI and do **not** consume any account quota.
+Tests execute inside disposable temporary directories against mock drivers. They do **not** invoke any real external subscription CLI and consume zero account quota.
 
 ### 6. Install the `sigbox` command (optional)
 
-From a clone of this repository:
+From a local clone of this repository:
 
 ```bash
 npm install -g .
 sigbox --dry-run --allow-agy < request.json
 ```
 
-Use `npm link` instead if you want edits to the clone to take effect immediately. `sigbox` is the same program as `node src/dispatch.cjs` and takes the same flags. The package name is `signalbox-cli` because `signalbox` is already taken on npm; it has not been published.
+Use `npm link` if you want edits in your clone to take effect immediately. `sigbox` invokes `src/dispatch.cjs` with identical flags. The manifest uses the package name `signalbox-cli` because `signalbox` is already taken on npm; it is not published.
 
-A global install keeps the example configs inside the package directory, so point `SIGNALBOX_ROUTING_CONFIG` and `SIGNALBOX_LOCAL_CONFIG` at your own copies instead of editing files there.
+A global install keeps example configs inside the package directory, so point `SIGNALBOX_ROUTING_CONFIG` and `SIGNALBOX_LOCAL_CONFIG` at your own copies rather than modifying installed package files.
+
 ---
 
-## Disclaimer and compatibility
+## Compatibility Baseline and Disclaimers
 
-Please read the following terms and technical boundaries before using this project:
+Review these technical boundaries before putting `signalbox` in front of local subscriptions:
 
-1. **Accounts and platform risk control**:
-   - This project only provides local process scheduling, argument validation and worktree isolation. It contains **no** code that bypasses authentication, cracks quotas, forges identity or evades rate limits.
-   - You are responsible for ensuring that the subscription accounts you use are obtained lawfully and that you comply with the relevant provider's terms of service. Any loss caused by rate limiting, bans, changes to risk-control policy or changes to quota rules is borne by you.
-2. **CLI version compatibility**:
-   - The drivers in this repository were written against these verified official CLI versions:
-     - **Claude Code CLI**: `2.1.336` (the `2.1.x` patch series is supported)
-     - **AGY CLI**: `1.5.27` (the `1.5.x` patch series is supported)
-     - **Node.js**: `>= 20.0.0`
-   - If an official CLI upgrade changes command-line arguments, the structure of `--output-format json` / `stream-json`, or the `/usage` response format, the drivers' strict version check will block the run and report an error. The matching driver under `src/drivers/` must then be updated before use.
+1. **Verified runtime and CLI baseline**:
+   - **Node.js**: `>= 20.0.0`
+   - **Claude Code CLI**: `2.1.336` (`2.1.x` patch series supported)
+   - **AGY CLI**: `1.5.27` (`1.5.x` patch series supported)
+   - If an upstream CLI update alters flags, `--output-format json` / `stream-json` schemas, or `/usage` responses, the driver's strict version and capability checks fail closed and halt the run until the matching driver under `src/drivers/` is updated.
+2. **Accounts and platform risk control**:
+   - `signalbox` provides local OS process scheduling, argument validation, and Git worktree isolation only. It contains **no** code that bypasses authentication, cracks quotas, forges identity, or evades rate limits.
+   - You are responsible for ensuring your subscription accounts are obtained lawfully and used in compliance with each provider's terms of service. Any loss resulting from rate limiting, account restrictions, risk-control enforcement, or quota policy changes is borne solely by you.
 3. **No guarantee of output quality**:
-   - This project only handles task routing, context isolation and receipt packaging. Reasoning accuracy, code generation quality and review depth depend entirely on the underlying subscription models you choose, how finely you split tasks, and your own collaboration rules. The project makes no uniform guarantee about the output quality of any cross-model combination.
-   - Any patch or conclusion returned by an external node is to be treated as input awaiting verification. The local controller must complete a second-evidence acceptance against the source and real tests.
+   - `signalbox` handles task routing, context isolation, and receipt packaging only. Reasoning accuracy, code quality, and review depth depend entirely on the underlying subscription models you select, how you decompose tasks, and your collaboration rules. No uniform guarantee is made for the output of any cross-model combination.
+   - Treat every patch or conclusion from an external node as unverified input. The local controller must complete second-evidence acceptance against the actual source tree and tests.
 
 ---
 
