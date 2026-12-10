@@ -63,10 +63,36 @@ async function locked(fn) {
   try { return fn(); } finally { fs.rmdirSync(lock); }
 }
 
+function validateSubagentPolicy(raw) {
+  if (raw === undefined) return { mode: 'capped', max_per_session: 1, allow_unbounded: false };
+  check(raw && typeof raw === 'object' && !Array.isArray(raw), 'invalid_subagent_policy');
+  check(['capped', 'unbounded'].includes(raw.mode), 'invalid_subagent_policy');
+  if (raw.mode === 'unbounded') {
+    check(raw.allow_unbounded === true, 'unsafe_subagent_policy');
+    return { mode: 'unbounded', max_per_session: null, allow_unbounded: true };
+  }
+  check(raw.allow_unbounded === undefined || typeof raw.allow_unbounded === 'boolean', 'invalid_subagent_policy');
+  check(Number.isInteger(raw.max_per_session) && raw.max_per_session >= 0 && raw.max_per_session <= 8, 'invalid_subagent_policy');
+  return { mode: 'capped', max_per_session: raw.max_per_session, allow_unbounded: false };
+}
+
+function subagentGuardLabel(policy) {
+  return policy.mode === 'unbounded' ? 'bypassed' : 'capped:' + policy.max_per_session;
+}
+
+function applySubagentPolicy(payload, policy) {
+  if (policy.mode === 'unbounded') return payload;
+  const rule = policy.max_per_session === 0
+    ? 'Do not spawn internal subagents during this session.'
+    : `Spawn at most ${policy.max_per_session} internal ${policy.max_per_session === 1 ? 'subagent' : 'subagents'} during this session.`;
+  return `[signalbox subagent_policy: mode=capped, max_per_session=${policy.max_per_session} — ${rule}]\n\n${payload}`;
+}
+
 function config() {
   check(fs.existsSync(routingFile), 'missing_routing_config');
   const c = read(routingFile);
   for (const [n, v] of Object.entries(caps)) check(c.limits[n] === v, 'unsafe_limits');
+  c.subagent_policy = validateSubagentPolicy(c.subagent_policy);
   check(['normal', 'conserve_codex'].includes(c.budget_mode), 'invalid_budget_mode');
   for (const intent of Object.keys(c.intents)) {
     const limit = c.timeout_ms[intent];
@@ -314,7 +340,8 @@ async function route(t, c, opts, decisions) {
         return receipt('failed', node, i > 0, step.reason, null, tree ? [tree] : []);
       }
     }
-    const result = await driver(node, c, opts.check ? '' : t.context_payload, opts.check, Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity));
+    const payload = opts.check ? '' : applySubagentPolicy(t.context_payload, c.subagent_policy);
+    const result = await driver(node, c, payload, opts.check, Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity));
     step.exit_code = result.code;
     if (result.override) step.manual_quota_override_until = result.override;
     if (result.reclaimed) step.tree_terminated = true;
@@ -363,7 +390,7 @@ async function stdin() {
 
 async function main() {
   const start = Date.now(), decisions = [];
-  let task_id = null, intent = null, result;
+  let task_id = null, intent = null, subagent_guard = null, result;
   try {
     const { values: o } = parseArgs({
       options: {
@@ -382,7 +409,9 @@ async function main() {
     }
     if (o.finish !== undefined) result = await finish(o.finish);
     else {
-      const c = config(), t = await stdin();
+      const c = config();
+      subagent_guard = subagentGuardLabel(c.subagent_policy);
+      const t = await stdin();
       validate(t, c);
       task_id = t.task_id; intent = t.intent;
       result = await route(t, c, o, decisions);
@@ -396,6 +425,7 @@ async function main() {
   const row = {
     timestamp, task_id, intent, decisions, fallback_triggered: result.fallback_triggered,
     duration_ms: Date.now() - start, exit_code: code, status: result.status, exit_reason: result.exit_reason,
+    ...(subagent_guard ? { subagent_guard } : {}),
   };
   try {
     await locked(() => {

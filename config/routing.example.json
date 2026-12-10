@@ -4,6 +4,11 @@
     "claude": 1,
     "agy": 1
   },
+  "subagent_policy": {
+    "mode": "capped",
+    "max_per_session": 1,
+    "allow_unbounded": false
+  },
   "timeout_ms": {
     "code_review": 240000,
     "quick_check": 240000,

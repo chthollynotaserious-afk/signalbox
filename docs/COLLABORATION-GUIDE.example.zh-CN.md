@@ -8,7 +8,10 @@
 
 ## 1. 并发上限与派单原则
 
-- **跨进程并发上限（`2 + 1 + 1`）**：调度器强制限制最多同时运行 2 个本地主控写任务交接槽（`codex`）、1 个 `claude` 外部会话、1 个 `agy` 外部会话。
+- **三档互斥并发与子代理策略（`limits` + `subagent_policy`）**：
+  1. **标准直连模式（`2 + 1 + 1` 或自定义部署下的 `2 + 2 + 2`）**：由调度器跨进程槽位锁直接管理顶层进程数，并通过 `subagent_policy: { "mode": "capped", "max_per_session": 0, "allow_unbounded": false }` 禁止外部 CLI 内部再派生子代理。
+  2. **受控子代理模式（`2 + 1(+1) + 1(+1)`，默认）**：外部节点保持 1 个顶层主会话槽，允许内部派生最多 1 个原生子代理（`subagent_policy: { "mode": "capped", "max_per_session": 1, "allow_unbounded": false }`）。
+  3. **自定义放行模式（`unbounded` / 燃额模式）**：通过显式配置 `"mode": "unbounded"` 与 `"allow_unbounded": true` 解除外部 CLI 子代理数量提示上限，供高余量订阅集中消耗，并在追踪日志中记录 `"subagent_guard": "bypassed"`；若仅设为 `"unbounded"` 而未显式开启 `"allow_unbounded": true` 则按 `fail-closed` 原则直接拦截（`unsafe_subagent_policy`）。无论处于何种模式，顶层槽位锁（`The Tablet`）、防按量扣费硬锁（`Deadman's Handle`）与超时整棵进程树回收（`Red Aspect`）均强制生效。
 - **最小上下文派单**：每次派单仅向外部节点发送完成任务所需的最小脱敏摘录，不发送凭据、个人隐私或无关业务数据。
 - **只读外部、写归本地**：外部 CLI 节点仅用于只读评审、方案分析或生成候选补丁；凡涉及 `require_write: true` 的写任务，一律交由本地主控在独立的 detached Git Worktree 中执行。
 - **失败收口**：同一试错路径连续两轮无进展时应停止该路径，保留检查点、最小复现与阻塞原因，避免无限重试消耗配额。
@@ -46,6 +49,6 @@
 
 ## 5. 故障恢复与可选浏览器验收
 
-- **超时清理**：节点超时后，Windows 通过 `taskkill /PID <pid> /T /F` 清理整棵进程树；Unix 通过 `SIGKILL` 终止子进程。仅在确认进程已彻底退出后才释放租约槽位，否则保持隔离（quarantine）等待人工核查 `leases/`。
+- **超时清理**：节点超时后，Windows 通过 `taskkill /PID <pid> /T /F` 清理整棵进程树；Unix 通过 `SIGKILL`（`-pid`）终止整组子进程树。仅在确认进程已彻底退出后才释放租约槽位，否则保持隔离（quarantine）等待人工核查 `leases/`。
 - **手动清锁**：切勿按时间批量清理锁目录；请先核对 `leases/*.json` 中的 `pid`、`task_id` 与 `started` 字段，确认无存活进程后再手动移除残留文件或空的 `.state-lock` 目录。
 - **可选浏览器验收占位**：如需结合本地浏览器进行端到端界面验收，请在 `config/local.json` 中配置独立的 `browser.profile_dir`、`browser.debug_port` 与 `browser.target_url`，并与日常工作浏览器配置彻底隔离。

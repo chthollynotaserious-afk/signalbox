@@ -8,7 +8,10 @@ This guide sets out the boundaries of collaboration between a local controller (
 
 ## 1. Concurrency limits and dispatch principles
 
-- **Cross-process concurrency limit (`2 + 1 + 1`)**: the dispatcher allows at most 2 local-controller write-handoff slots (`codex`), 1 external `claude` session and 1 external `agy` session at the same time.
+- **Three mutually exclusive concurrency tiers (`limits` + `subagent_policy`)**:
+  1. **Standard direct mode (`2 + 1 + 1`, or `2 + 2 + 2` in customized deployments)**: top-level OS processes are governed directly by the dispatcher's cross-process slot locks (`codex`, `claude`, `agy`), with `subagent_policy: { "mode": "capped", "max_per_session": 0, "allow_unbounded": false }` forbidding external CLIs from spawning internal subagents.
+  2. **Controlled subagent mode (`2 + 1(+1) + 1(+1)`, default)**: each external node keeps 1 top-level main-session slot and is permitted to spawn at most 1 native internal subagent (`subagent_policy: { "mode": "capped", "max_per_session": 1, "allow_unbounded": false }`).
+  3. **Custom unbounded / burn mode (`unbounded`)**: explicitly lifts the internal subagent cap hint (`"mode": "unbounded"`, `"allow_unbounded": true`) for concentrated use of high-headroom subscriptions, recording `"subagent_guard": "bypassed"` in trace logs. Setting `"mode": "unbounded"` without `"allow_unbounded": true` fails closed (`unsafe_subagent_policy`). Regardless of tier, top-level slot locks (`The Tablet`), fail-closed billing locks (`Deadman's Handle`), and timeout process-tree cleanup (`Red Aspect`) remain strictly enforced.
 - **Minimum-context dispatch**: each dispatch sends an external node only the smallest redacted excerpt needed for the task. Never send credentials, personal data or unrelated business data.
 - **External read-only, writes stay local**: external CLI nodes are used only for read-only review, analysis, or generating candidate patches. Any write task (`require_write: true`) is executed by the local controller in a separate detached Git worktree.
 - **Close out failures**: when the same trial path makes no progress for two consecutive rounds, stop it. Keep the checkpoint, a minimal reproduction and the blocking reason, rather than retrying without end and burning quota.
@@ -46,6 +49,6 @@ This guide sets out the boundaries of collaboration between a local controller (
 
 ## 5. Failure recovery and optional browser acceptance
 
-- **Timeout cleanup**: when a node times out, Windows clears the whole process tree with `taskkill /PID <pid> /T /F`, and Unix terminates the child with `SIGKILL`. The lease slot is released only once the process is confirmed to have exited completely; otherwise it stays in quarantine until someone inspects `leases/` by hand.
+- **Timeout cleanup**: when a node times out, Windows clears the whole process tree with `taskkill /PID <pid> /T /F`, and Unix terminates the full process group with `SIGKILL` (`-pid`). The lease slot is released only once the process is confirmed to have exited completely; otherwise it stays in quarantine until someone inspects `leases/` by hand.
 - **Manual lock clearing**: never clear the lock directory in bulk by age. First check the `pid`, `task_id` and `started` fields in `leases/*.json`, confirm no live process remains, and only then remove the leftover files or the empty `.state-lock` directory by hand.
 - **Optional browser acceptance placeholder**: for end-to-end UI acceptance with a local browser, configure a dedicated `browser.profile_dir`, `browser.debug_port` and `browser.target_url` in `config/local.json`, fully isolated from your everyday browser profile.

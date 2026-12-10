@@ -347,3 +347,91 @@ require('node:child_process').spawnSync = (_exe, args, opts) => {
     );
   }
 });
+
+test('subagent_policy enforces capped hints, fail-closed unbounded guard, and bypassed trace marker', async t => {
+  const captureClaude = `
+const input = fs.readFileSync(0, 'utf8');
+fs.writeFileSync(path.join(__dirname, '..', '..', 'captured-input'), input);
+console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype: 'success', is_error: false, result: 'CLAUDE_POLICY_OK' } }));`;
+
+  // 1. Default capped mode (max_per_session: 1 from routing.example.json)
+  {
+    const root = fixture(t);
+    fakeDriver(root, 'claude', captureClaude);
+    const { code, receipt: r } = await run(root, flags);
+    assert.equal(code, 0);
+    assert.equal(r.output, 'CLAUDE_POLICY_OK');
+    const captured = fs.readFileSync(path.join(root, 'captured-input'), 'utf8');
+    assert.match(captured, /mode=capped, max_per_session=1/);
+    assert.match(captured, /Spawn at most 1 internal subagent/);
+    assert.ok(captured.endsWith('AUTHORIZED_FIXTURE_TEXT'));
+    const row = JSON.parse(fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim());
+    assert.equal(row.subagent_guard, 'capped:1');
+  }
+
+  // 2. Capped zero-subagent mode (max_per_session: 0)
+  {
+    const root = fixture(t);
+    const file = path.join(root, 'config', 'routing.json');
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    c.subagent_policy = { mode: 'capped', max_per_session: 0, allow_unbounded: false };
+    fs.writeFileSync(file, JSON.stringify(c));
+    fakeDriver(root, 'claude', captureClaude);
+    const { code } = await run(root, flags);
+    assert.equal(code, 0);
+    const captured = fs.readFileSync(path.join(root, 'captured-input'), 'utf8');
+    assert.match(captured, /mode=capped, max_per_session=0/);
+    assert.match(captured, /Do not spawn internal subagents/);
+    const row = JSON.parse(fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim());
+    assert.equal(row.subagent_guard, 'capped:0');
+  }
+
+  // 3. Fail-closed when mode is unbounded without allow_unbounded: true, or invalid mode
+  {
+    const root = fixture(t);
+    const file = path.join(root, 'config', 'routing.json');
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fakeDriver(root, 'claude', captureClaude);
+    for (const [policy, expectedReason] of [
+      [{ mode: 'unbounded', max_per_session: 1, allow_unbounded: false }, 'unsafe_subagent_policy'],
+      [{ mode: 'unbounded' }, 'unsafe_subagent_policy'],
+      [{ mode: 'free', max_per_session: 1, allow_unbounded: false }, 'invalid_subagent_policy'],
+      [{ mode: 'capped', max_per_session: -1, allow_unbounded: false }, 'invalid_subagent_policy'],
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ ...c, subagent_policy: policy }));
+      const res = await run(root, flags);
+      assert.equal(res.code, 1);
+      assert.equal(res.receipt.status, 'failed');
+      assert.equal(res.receipt.exit_reason, expectedReason);
+    }
+    assert.deepEqual(findFiles(root, /^called-/), []);
+  }
+
+  // 4. Explicit unbounded burn mode lifts prompt hint, logs subagent_guard: "bypassed", and keeps hard locks active
+  {
+    const root = fixture(t);
+    const file = path.join(root, 'config', 'routing.json');
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    c.subagent_policy = { mode: 'unbounded', max_per_session: 1, allow_unbounded: true };
+    fs.writeFileSync(file, JSON.stringify(c));
+    fakeDriver(root, 'claude', captureClaude);
+    const { code, receipt: r } = await run(root, flags);
+    assert.equal(code, 0);
+    assert.equal(r.output, 'CLAUDE_POLICY_OK');
+    assert.equal(fs.readFileSync(path.join(root, 'captured-input'), 'utf8'), 'AUTHORIZED_FIXTURE_TEXT');
+    const lines = fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim().split('\n');
+    assert.equal(JSON.parse(lines[0]).subagent_guard, 'bypassed');
+
+    // Hard billing lock still blocks claude without --credits-off-confirmed
+    const unconfirmed = await run(root, ['--allow-claude']);
+    assert.equal(unconfirmed.receipt.node_used, 'codex');
+    assert.equal(fs.readFileSync(path.join(root, 'called-claude'), 'utf8'), '1');
+    assert.equal((await run(root, ['--finish', unconfirmed.receipt.output.lease_token])).receipt.status, 'released');
+
+    // Top-level concurrency cap still fails closed
+    fs.writeFileSync(file, JSON.stringify({ ...c, limits: { ...c.limits, claude: 2 } }));
+    const overLimit = await run(root, flags);
+    assert.equal(overLimit.code, 1);
+    assert.equal(overLimit.receipt.exit_reason, 'unsafe_limits');
+  }
+});

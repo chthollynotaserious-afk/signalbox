@@ -24,8 +24,14 @@ A railway signal box does not drive trains. It governs occupancy, throws points 
 
 Every safeguard in `signalbox` is enforced as an OS-level lock, config assertion, or Git boundary before a child process is allowed to run.
 
-### The Tablet — cross-process slot locking (`2+1+1`)
-On a single-line railway, no train enters a section without holding the physical tablet for that block. In `src/dispatch.cjs`, an atomic directory lock (`.state-lock`) and lease files under `~/.signalbox/state/leases/` enforce fixed cross-process concurrency caps: `codex: 2`, `claude: 1`, `agy: 1`. Only the holder of a live lease enters a node; when every slot is occupied, the request falls back down the intent's routing chain.
+### The Tablet — cross-process slot locking (`2+1+1`) and three-tier concurrency
+On a single-line railway, no train enters a section without holding the physical tablet for that block. In `src/dispatch.cjs`, an atomic directory lock (`.state-lock`) and lease files under `~/.signalbox/state/leases/` enforce fixed cross-process top-level concurrency caps (`codex: 2`, `claude: 1`, `agy: 1`). Only the holder of a live lease enters a node; when every slot is occupied, the request falls back down the intent's routing chain.
+
+Top-level slots pair with `subagent_policy` in `config/routing.json` to form three mutually exclusive concurrency tiers:
+
+1. **Standard direct mode (`2 + 1 + 1`, or `2 + 2 + 2` in customized deployments)**: top-level OS sessions are governed directly by slot leases, with `subagent_policy: { "mode": "capped", "max_per_session": 0, "allow_unbounded": false }` instructing external CLIs not to spawn internal subagents.
+2. **Controlled subagent mode (`2 + 1(+1) + 1(+1)`, default)**: each external node keeps one top-level session slot and may spawn at most one internal subagent (`subagent_policy: { "mode": "capped", "max_per_session": 1, "allow_unbounded": false }`).
+3. **Custom unbounded / burn mode (`unbounded`)**: explicitly lifts the internal subagent cap hint for high-headroom subscription burn (`"mode": "unbounded"`, `"allow_unbounded": true`), recording `"subagent_guard": "bypassed"` in the trace log. Setting `"mode": "unbounded"` without `"allow_unbounded": true` fails closed (`unsafe_subagent_policy`). Top-level slot locks (`The Tablet`), fail-closed billing locks (`Deadman's Handle`), and process-tree cleanup (`Red Aspect`) remain mandatory in every mode.
 
 ### Deadman's Handle — fail-closed billing guardrails
 A deadman's handle cuts power the instant deliberate operator confirmation is absent. Whenever first-party subscription routing cannot be proved, `signalbox` refuses to spawn:
@@ -37,7 +43,7 @@ A deadman's handle cuts power the instant deliberate operator confirmation is ab
 The main line is never edited in place while a switch is open. External nodes (`claude`, `agy`) are strictly read-only. Any request with `require_write: true` is shunted off external nodes and handed back to the local controller inside a fresh Git detached worktree under `~/.signalbox/worktrees`. After marshaling and testing edits on the siding, the controller releases the lease with `--finish <lease_token>`. `signalbox` compares every changed and untracked file against `allowed_paths`; any modification outside scope trips `review_required` before anything joins the main line.
 
 ### Red Aspect — persistent cooldown and process-tree cleanup
-When a node fails, hits a rate limit, or stalls past its deadline, the block drops to red. `src/dispatch.cjs` atomically records the outage window in `~/.signalbox/state/node-health.json`; during `cooldown_ms`, traffic bypasses the node and falls back along the chain. On timeout or oversized output, `signalbox` terminates the entire child process tree—`taskkill /T /F` on Windows, `SIGKILL` on Unix—so no orphaned process lingers to drain subscription quota. If tree termination cannot be verified, the lease stays quarantined and the node remains at red.
+When a node fails, hits a rate limit, or stalls past its deadline, the block drops to red. `src/dispatch.cjs` atomically records the outage window in `~/.signalbox/state/node-health.json`; during `cooldown_ms`, traffic bypasses the node and falls back along the chain. On timeout or oversized output, `signalbox` terminates the entire child process tree—`taskkill /T /F` on Windows, process-group `SIGKILL` (`-pid`) on Unix—so no orphaned process lingers to drain subscription quota. If tree termination cannot be verified, the lease stays quarantined and the node remains at red.
 
 Every dispatch appends an audit record to `~/.signalbox/state/traces/YYYY-MM-DD.jsonl`. Any patch or conclusion returned by an external node remains unverified input until the local controller completes second-evidence acceptance against the source tree and real tests.
 
