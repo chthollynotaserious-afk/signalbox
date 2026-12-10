@@ -242,7 +242,7 @@ node src/dispatch.cjs --finish 550e8400-e29b-41d4-a716-446655440000
 ### 5. Run the offline tests
 
 ```bash
-node --test tests/dispatch.test.cjs
+node --test
 ```
 
 Tests execute inside disposable temporary directories against mock drivers. They do **not** invoke any real external subscription CLI and consume zero account quota.
@@ -270,6 +270,18 @@ micro-tagged line (`T1 s:OK f:<files> v:<verification> e:<error|-> a:<assumption
 line is saved as `~/.signalbox/artifacts/<task_id>_step<n>.md` and that path becomes the next node's
 `context_payload`. Any `s:BLK`, `s:OS`, `s:RTY` or invalid reply aborts the chain and releases all
 leases. Details are in [PROTOCOL.md](PROTOCOL.md).
+
+### `driver:model` aliases, wire gate and ledger
+
+- `--node claude:haiku` (one node, no fallback) and `--chain claude:haiku,agy:carbon` resolve aliases from
+  [`aliases.json`](aliases.json) (`claude:haiku|sonnet|opus`, `agy:hydrogen|neon|carbon`,
+  `codex:luna|sol|astra`) and forward the exact `--model` and `--effort` to the CLI. `codex` aliases are
+  valid for `--node` only (a handoff reports the resolved model and effort); chains stay `claude`/`agy`.
+- Every external dispatch is wire-validated by default; `--raw-output` opts a single dispatch out.
+  `--lane literature|storyboard` additionally allows a short director's note before the wire line.
+- Completed output is claim-checked to `<artifact_dir>/<task_id>.md` (`artifact_ptr` in the receipt) and each
+  executed dispatch appends a row to `~/.signalbox/state.jsonl` (`SIGNALBOX_STATE_LEDGER` overrides).
+- Prompts are assembled static-first (rules, target files, then the dynamic tail) so the prefix caches.
 
 ## Compatibility Baseline and Disclaimers
 

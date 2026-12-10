@@ -21,7 +21,7 @@ plus two extra checks: the reply must be a single line (no line breaks) and at m
 
 Prose, markdown fences, several lines or an unknown status are `INVALID_WIRE_FORMAT`.
 signalbox then re-asks the same node once with a `RETRY_WIRE_ONLY` prompt. If the second reply is
-still invalid the chain halts with `T<n> s:BLK f:- v:- e:SY@wire_gate a:-`.
+still invalid the chain halts with `T<n> s:BLK f:- v:- e:WC@wire_gate a:-`.
 
 ## Relay pipeline
 
@@ -45,4 +45,58 @@ or put `"pipeline": ["claude", "agy"]` in the task JSON (if both are given they 
   carries that step's raw reply.
 - Success returns `status: "completed"`, the last wire line as `output`, and one `relay` artifact per hop.
 
-The wire gate applies to relay pipelines only; ordinary single dispatches keep their existing output contract.
+## Global wire gate
+
+Wire validation is on for every external dispatch (single `route` dispatches and relays alike). Opt out of a
+single dispatch with `--raw-output`; a relay cannot run raw (`invalid_flags`), and `--check`, `deliver_patch`
+dispatches and codex handoffs are not gated. A single dispatch that is still invalid after the one
+`RETRY_WIRE_ONLY` retry fails closed: `status: "failed"`, `exit_reason: "wire_gate"`,
+`output: "T1 s:BLK f:- v:- e:WC@wire_gate a:-"`, and it never falls back to another node. A valid non-`OK` line
+fails with `exit_reason: "step_<status>"`. On success `output` is the wire line.
+
+The gate looks at the last non-empty line. For the strict lanes nothing may precede it.
+
+### Hybrid lanes (`--lane literature|storyboard`, or `"lane"` in the task JSON)
+
+A short director's note may precede the final wire line:
+
+| note length (whitespace collapsed) | result |
+| --- | --- |
+| up to 80 characters | accepted |
+| 81 to 120 characters | accepted, receipt gets `warnings: ["director_note_over_80"]` |
+| over 120 characters | `INVALID_WIRE_FORMAT` (retry once, then fail closed) |
+
+Markdown fences in the note are rejected. The note is handed to the next relay hop and, if present, stored in
+`<task_id>.meta.json` (`{"lane":...,"note":...}`, at most 200 characters).
+
+## `driver:model` aliases
+
+`--node <token>` and `--chain <token,...>` (and `pipeline` in the task JSON) take `driver` or `driver:alias`.
+`aliases.json` maps each alias to `{ "model", "effort" }`, which are passed to the CLI as `--model` and
+`--effort`. Without an alias the `routing.json` model is used. Unknown drivers or aliases and unsafe table
+entries fail closed (`invalid_alias`, `invalid_aliases`). `--node` runs exactly that node (no routing fallback)
+and cannot be combined with `--chain`. `codex:<alias>` is a controller handoff whose output also carries
+`model` and `effort`; codex is not allowed inside a chain. Set `SIGNALBOX_ALIASES` to use another table; if
+`aliases.json` is absent the built-in defaults apply.
+
+## Claim-check and state ledger
+
+- Completed output is written to `<artifact_dir>/<task_id>.md` and the receipt gets `artifact_ptr`
+  (`output` stays inline for compatibility). Relay hops still write `<task_id>_step<n>.md`.
+- Each executed dispatch (not `--dry-run`, `--check` or `--finish`) appends one JSON row to the ledger,
+  default `<parent of artifact_dir>/state.jsonl` (`~/.signalbox/state.jsonl`; `SIGNALBOX_STATE_LEDGER` or
+  `state_ledger` in `config/local.json` override):
+  `{ timestamp, task_id, node, lane, status, artifact_ptr, duration_ms }`.
+  Artifact or ledger write failures never change the dispatch result; they add `artifact_error` or
+  `ledger_error` to the receipt.
+
+## Static-first context
+
+Every external prompt is assembled in a fixed order so the prefix is byte-identical across tasks:
+
+1. static rules: subagent policy line, then `PROTOCOL.md` and `AGENTS.md` from the install root (missing files are skipped);
+2. static target files: task `target_files` (at most 16 paths, each at most 128 KiB, 512 KiB in total), de-duplicated and sorted,
+   read relative to the working directory, symlinks and paths that leave it refused (`invalid_target_file`);
+3. dynamic tail: `f:<previous artifact or ->`, `note:<director note or ->`, the wire contract (with the step number), then the work order.
+
+Nothing task-specific appears before the tail marker.

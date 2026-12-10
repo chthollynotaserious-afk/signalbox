@@ -1,0 +1,17 @@
+{
+  "claude": {
+    "haiku": { "model": "haiku", "effort": "low" },
+    "sonnet": { "model": "sonnet", "effort": "medium" },
+    "opus": { "model": "opus", "effort": "high" }
+  },
+  "agy": {
+    "hydrogen": { "model": "gemini-4-hydrogen-low", "effort": "low" },
+    "neon": { "model": "gemini-4-neon-low", "effort": "low" },
+    "carbon": { "model": "gemini-4-carbon-low", "effort": "low" }
+  },
+  "codex": {
+    "luna": { "model": "luna", "effort": "low" },
+    "sol": { "model": "sol", "effort": "medium" },
+    "astra": { "model": "astra", "effort": "high" }
+  }
+}
