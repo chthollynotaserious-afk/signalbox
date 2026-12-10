@@ -35,7 +35,7 @@ function resolveExecutable(configured) {
   return 'agy';
 }
 
-const verifiedVersion = '1.5.27';
+const defaultVerifiedVersion = '1.5.27';
 const localConfig = loadLocalConfig();
 const executable = resolveExecutable(process.env.SIGNALBOX_AGY_BIN || localConfig.agy?.executable);
 const settingsDir = expandHome(process.env.SIGNALBOX_AGY_SETTINGS_DIR || localConfig.agy?.settings_dir || path.join(os.homedir(), '.gemini'));
@@ -108,8 +108,11 @@ function main() {
       'list-models': { type: 'boolean' },
       model: { type: 'string' },
       effort: { type: 'string' },
+      'verified-version': { type: 'string', default: defaultVerifiedVersion },
     },
   });
+  const verifiedVersion = values['verified-version'];
+  if (!/^\d+\.\d+\.\d+$/.test(verifiedVersion)) throw new Error('Invalid --verified-version.');
   const timeout = Number(values['dispatch-timeout-ms'] ?? 120000);
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 360000) throw new Error('Invalid inference timeout.');
   const until = values['manual-quota-override-until'];
