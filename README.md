@@ -1,125 +1,130 @@
 # signalbox
 
+**English** | [简体中文](README.zh-CN.md)
+
 > Local-first CLI router and scheduler that reuses your logged-in subscriptions with fail-closed billing guardrails.
 
-零依赖的本地多代理 CLI 调度器（Zero-dependency Local Multi-Agent CLI Dispatcher）。
+A zero-dependency local multi-agent CLI dispatcher.
 
-信号楼不驾驶列车。它只决定哪一条进路可以开放、哪一段轨道此刻被占用，并在条件不明时保持红灯。signalbox 对本地 CLI 做同样的事：把任务排定到已登录的第一方订阅 CLI（如 Claude Code、Antigravity / AGY CLI、Codex 等主控端），在多个进程之间联锁槽位，让任何可能产生额外扣费的路径保持关闭。
+A signal box does not drive trains. It decides which route may be opened and which stretch of track is occupied right now, and it holds the signal at red whenever the facts are unclear. signalbox does the same for local CLIs: it schedules tasks onto first-party subscription CLIs you are already logged in to (Claude Code, Antigravity / AGY CLI, and controllers such as Codex), interlocks slots across processes, and keeps every path that could incur extra charges closed.
 
-具体而言，它内置**防额外扣费硬锁**、**跨进程并发槽位控制（`2+1+1`）**、**节点熔断冷却**、**Git Worktree 写隔离**以及**主控二次证据验收闭环**。
+Concretely, it provides a **hard lock against extra billing**, **cross-process concurrency slots (`2+1+1`)**, **node circuit-breaking with cooldown**, **Git worktree write isolation**, and a **second-evidence acceptance loop on the controller side**.
 
 ---
 
-## 核心概念
+## Core concepts
 
-下列名称是对既有机制的比喻，不引入新的行为。
+The names below are metaphors for existing mechanisms. They introduce no new behavior.
 
-| 隐喻 | 对应机制 | 实现位置 |
+| Metaphor | Mechanism | Where |
 | --- | --- | --- |
-| **The Tablet**（路牌） | 跨进程槽位锁：原子目录锁（`.state-lock`）与租约文件（`leases/`）。持有租约者才可进入区间。 | `src/dispatch.cjs` |
-| **The Siding**（侧线） | 写任务（`require_write: true`）在独立的 Git detached worktree 中运行，主线不受影响；`--finish` 时比对 `allowed_paths`，越界即标记 `review_required`。 | `src/dispatch.cjs` |
-| **Deadman's Handle**（死人手柄） | 防扣费 fail-closed 硬锁：无法确认处于第一方订阅、且未显式确认 credits 关闭时，子进程不会启动。 | `src/drivers/claude-cli.cjs`、`src/drivers/agy-cli.cjs` |
-| **Red Aspect**（红灯） | 熔断冷却：节点异常或限流后写入 `node-health.json`，冷却期内显示红灯，请求按链回退。 | `src/dispatch.cjs` |
+| **The Tablet** | Cross-process slot lock: an atomic directory lock (`.state-lock`) and lease files (`leases/`). Only the holder of a lease may enter the section. | `src/dispatch.cjs` |
+| **The Siding** | Write tasks (`require_write: true`) run in a separate Git detached worktree, leaving the main line untouched. On `--finish`, changes are checked against `allowed_paths`; anything outside is flagged `review_required`. | `src/dispatch.cjs` |
+| **Deadman's Handle** | The fail-closed billing lock: if the run cannot be confirmed as a first-party subscription, or credits-off has not been explicitly confirmed, the child process is never started. | `src/drivers/claude-cli.cjs`, `src/drivers/agy-cli.cjs` |
+| **Red Aspect** | Circuit-breaking cooldown: after a node error or rate limit, state is written to `node-health.json`; during the cooldown the node shows red and requests fall back along the chain. | `src/dispatch.cjs` |
 
 ---
 
-## 核心特性
+## Features
 
-- **零第三方依赖**：纯 Node.js 原生内置模块实现（`node:fs`、`node:child_process`、`node:util`、`node:crypto`），无需 `npm install`。
-- **防额外扣费熔断**：
-  - **Claude 驱动（`src/drivers/claude-cli.cjs`）**：强制校验第一方 `claude.ai` Pro 登录态，检查并拦截第三方代理/API Key/Gateway 配置，且未显式传入 `--credits-off-confirmed` 时在子进程启动前直接阻断。
-  - **AGY 驱动（`src/drivers/agy-cli.cjs`）**：每次运行生成临时严格会话配置，硬编码 `useG1Credits: false` 与 `toolPermission: "strict"`，禁止回退使用付费积分。
-- **跨进程并发控制与熔断**：通过原子目录锁（`.state-lock`）与租约文件（`leases/`）在多进程间强制执行 `codex: 2`、`claude: 1`、`agy: 1` 的并发上限；节点异常或限流时自动写入 `node-health.json` 进入冷却期并按链回退。
-- **Git Worktree 写隔离与越界审计**：写任务（`require_write: true`）一律在独立的 detached worktree 中进行，释放租约（`--finish <lease_token>`）时自动比对 `allowed_paths`，发现越界修改立即标记 `review_required`。
-- **超时进程树清理**：Windows 下使用 `taskkill /T /F`、Unix 下使用 `SIGKILL` 清理超时子进程树，防止僵尸进程继续占用订阅配额。
+- **Zero third-party dependencies**: built only on Node.js built-in modules (`node:fs`, `node:child_process`, `node:util`, `node:crypto`). No `npm install` needed.
+- **Fail-closed billing guard**:
+  - **Claude driver (`src/drivers/claude-cli.cjs`)**: requires a first-party `claude.ai` Pro login, detects and rejects third-party proxy, API key, or gateway configuration, and blocks before the child process starts unless `--credits-off-confirmed` is passed explicitly.
+  - **AGY driver (`src/drivers/agy-cli.cjs`)**: generates a strict temporary session config on every run, hard-coding `useG1Credits: false` and `toolPermission: "strict"`, so it cannot fall back to paid credits.
+- **Cross-process concurrency control and circuit-breaking**: an atomic directory lock (`.state-lock`) and lease files (`leases/`) enforce the limits `codex: 2`, `claude: 1`, `agy: 1` across processes. On node errors or rate limits, `node-health.json` is written, the node enters cooldown, and requests fall back along the chain.
+- **Git worktree write isolation and out-of-scope audit**: write tasks (`require_write: true`) always run in a separate detached worktree. On releasing the lease (`--finish <lease_token>`), changes are compared with `allowed_paths`, and any out-of-scope modification is flagged `review_required` immediately.
+- **Process-tree cleanup on timeout**: `taskkill /T /F` on Windows and `SIGKILL` on Unix terminate the timed-out process tree, so no zombie keeps consuming subscription quota.
 
 ---
 
-## 架构概览
+## Architecture
 
 ```text
-+--------------------+      JSON (stdin)      +-------------------------+
-|  Local Controller  | ---------------------> |    src/dispatch.cjs     |
-|  (e.g. Codex CLI)  | <--------------------- |  - 校验配置与请求范围   |
-+--------------------+     Receipt (stdout)   |  - 跨进程租约锁 (2+1+1)  |
-         |                                    |  - 熔断冷却与链式回退    |
-         | require_write: true                +------------+------------+
-         v                                                 |
-+--------------------+                        +------------+------------+
-|  Detached Worktree |                        |                         |
-|  (--finish 审计)   |                        v                         v
-+--------------------+          +----------------------+   +----------------------+
-                                | drivers/claude-cli   |   |  drivers/agy-cli     |
-                                | - 第一方 Pro 校验     |   | - useG1Credits:false |
-                                | - credits-off 硬锁    |   | - /usage 配额预检     |
-                                | - 脱敏与只读工具限制   |   | - strict 权限隔离     |
-                                +----------------------+   +----------------------+
++--------------------+      JSON (stdin)      +-----------------------------+
+|  Local Controller  | ---------------------> |      src/dispatch.cjs       |
+|  (e.g. Codex CLI)  | <--------------------- |  - validate config/request  |
++--------------------+     Receipt (stdout)   |  - cross-process lease      |
+         |                                    |    lock (2+1+1)             |
+         | require_write: true                |  - cooldown and fallback    |
+         v                                    +--------------+--------------+
++--------------------+                                       |
+|  Detached Worktree |                        +--------------+--------------+
+|  (--finish audit)  |                        |                             |
++--------------------+                        v                             v
+                                +--------------------------+  +--------------------------+
+                                | drivers/claude-cli       |  | drivers/agy-cli          |
+                                | - first-party Pro check  |  | - useG1Credits: false    |
+                                | - credits-off hard lock  |  | - /usage quota pre-check |
+                                | - redaction, read-only   |  | - strict permission      |
+                                |   tool restrictions      |  |   isolation              |
+                                +--------------------------+  +--------------------------+
 ```
 
-### 目录结构
+### Directory layout
 
 ```text
 signalbox/
 ├── config/
-│   ├── local.example.json          # 本机路径与浏览器占位配置模板
-│   └── routing.example.json        # 通用路由链、超时与预算模式配置模板
+│   ├── local.example.json          # Template for local paths and browser placeholders
+│   └── routing.example.json        # Template for generic routing chains, timeouts and budget modes
 ├── docs/
-│   └── COLLABORATION-GUIDE.example.md  # 多代理协作规范与验收手册模板
+│   └── COLLABORATION-GUIDE.example.md  # Template for multi-agent collaboration and acceptance rules
 ├── src/
-│   ├── dispatch.cjs                # 统一调度入口（并发槽、熔断、worktree 隔离）
+│   ├── dispatch.cjs                # Dispatch entry point (slots, circuit-breaking, worktree isolation)
 │   └── drivers/
-│       ├── agy-cli.cjs             # AGY CLI 封装驱动
-│       └── claude-cli.cjs          # Claude Code CLI 封装驱动
+│       ├── agy-cli.cjs             # AGY CLI wrapper driver
+│       └── claude-cli.cjs          # Claude Code CLI wrapper driver
 ├── tests/
-│   └── dispatch.test.cjs           # 完全离线的契约与隔离单元测试
+│   └── dispatch.test.cjs           # Fully offline contract and isolation tests
 ├── .gitignore
 ├── LICENSE                         # MIT License
-└── README.md
+├── README.md                       # English
+└── README.zh-CN.md                 # 简体中文
 ```
 
 ---
 
-## 快速上手
+## Quick start
 
-### 1. 环境要求
+### 1. Requirements
 
-- **Node.js**：`>= 20.0.0`（支持 `node --test` 与 `node:util` `parseArgs`）
-- **Git**：用于写任务的 detached worktree 隔离与 diff 范围审计
-- 已在本地完成第一方登录的订阅 CLI（按需启用）：`claude` / `agy`
+- **Node.js**: `>= 20.0.0` (for `node --test` and `node:util` `parseArgs`)
+- **Git**: used for detached worktree isolation of write tasks and for diff-scope auditing
+- Subscription CLIs already logged in locally with a first-party account (enable as needed): `claude` / `agy`
 
-### 2. 复制配置文件
+### 2. Copy the config files
 
 ```bash
 cp config/routing.example.json config/routing.json
 cp config/local.example.json config/local.json
 ```
 
-> `config/routing.json` 与 `config/local.json` 已被 `.gitignore` 忽略，不会误提交至仓库。
+> `config/routing.json` and `config/local.json` are listed in `.gitignore`, so they will not be committed by accident.
 
-按需修改 `config/local.json` 中的可执行文件路径或缓存目录，或直接通过环境变量覆盖：
+Edit the executable paths or cache directories in `config/local.json` as needed, or override them with environment variables:
 
-| 环境变量 | 说明 | 默认值 |
+| Variable | Description | Default |
 | --- | --- | --- |
-| `SIGNALBOX_ROUTING_CONFIG` | 路由配置文件路径 | `<repo>/config/routing.json` |
-| `SIGNALBOX_LOCAL_CONFIG` | 本机路径配置文件路径 | `<repo>/config/local.json` |
-| `SIGNALBOX_STATE_DIR` | 租约、健康状态与追踪日志目录 | `~/.signalbox/state` |
-| `SIGNALBOX_WORKTREE_ROOT` | 写任务 detached worktree 根目录 | `~/.signalbox/worktrees` |
-| `SIGNALBOX_CLAUDE_BIN` | Claude CLI 可执行文件或命令名 | `claude`（或本机默认安装路径） |
-| `SIGNALBOX_CLAUDE_CONFIG_DIR` | Claude 配置目录 | `~/.claude` |
-| `SIGNALBOX_CLAUDE_USAGE_HELPER` | 可选的独立 `/usage` 面板解析脚本 | `null` |
-| `SIGNALBOX_AGY_BIN` | AGY CLI 可执行文件或命令名 | `agy`（或本机默认安装路径） |
-| `SIGNALBOX_AGY_SETTINGS_DIR` | AGY 设置目录 | `~/.gemini` |
+| `SIGNALBOX_ROUTING_CONFIG` | Path to the routing config file | `<repo>/config/routing.json` |
+| `SIGNALBOX_LOCAL_CONFIG` | Path to the local paths config file | `<repo>/config/local.json` |
+| `SIGNALBOX_STATE_DIR` | Directory for leases, health state and trace logs | `~/.signalbox/state` |
+| `SIGNALBOX_WORKTREE_ROOT` | Root directory for write-task detached worktrees | `~/.signalbox/worktrees` |
+| `SIGNALBOX_CLAUDE_BIN` | Claude CLI executable or command name | `claude` (or the default local install path) |
+| `SIGNALBOX_CLAUDE_CONFIG_DIR` | Claude config directory | `~/.claude` |
+| `SIGNALBOX_CLAUDE_USAGE_HELPER` | Optional standalone script that parses the `/usage` panel | `null` |
+| `SIGNALBOX_AGY_BIN` | AGY CLI executable or command name | `agy` (or the default local install path) |
+| `SIGNALBOX_AGY_SETTINGS_DIR` | AGY settings directory | `~/.gemini` |
 
-### 3. 标准请求与调用示例
+### 3. Standard request and invocation examples
 
-请求体通过 UTF-8 `stdin` 传入 `src/dispatch.cjs`：
+The request body is passed to `src/dispatch.cjs` as UTF-8 `stdin`:
 
 ```json
 {
   "task_id": "review-001",
   "intent": "code_review",
   "allowed_paths": ["src/dispatch.cjs"],
-  "context_payload": "请审查给定源码片段中的超时与锁释放边界条件。",
+  "context_payload": "Review the timeout and lock-release edge cases in the given source snippet.",
   "require_write": false
 }
 ```
@@ -127,19 +132,19 @@ cp config/local.example.json config/local.json
 #### Bash / macOS / Linux
 
 ```bash
-# 1. Dry-run（仅校验配置、路由链与输入结构，不调用外部 CLI）
+# 1. Dry run (validates config, routing chain and input shape; calls no external CLI)
 cat <<'EOF' | node src/dispatch.cjs --dry-run --allow-claude --credits-off-confirmed
-{"task_id":"review-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"审查片段","require_write":false}
+{"task_id":"review-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"Review this snippet","require_write":false}
 EOF
 
-# 2. 预检（--check，验证认证与参数兼容性，不发送推理内容）
+# 2. Pre-check (--check verifies authentication and argument compatibility; sends no inference content)
 cat <<'EOF' | node src/dispatch.cjs --check --allow-claude --allow-agy
 {"task_id":"check-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"check","require_write":false}
 EOF
 
-# 3. 正式派单（须显式授权目标节点与计费关闭确认）
+# 3. Real dispatch (target nodes and credits-off confirmation must be authorized explicitly)
 cat <<'EOF' | node src/dispatch.cjs --allow-claude --credits-off-confirmed --allow-agy
-{"task_id":"review-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"请审查给定源码片段","require_write":false}
+{"task_id":"review-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"Review the given source snippet","require_write":false}
 EOF
 ```
 
@@ -151,7 +156,7 @@ $request = @{
   task_id = 'review-001'
   intent = 'code_review'
   allowed_paths = @('src/dispatch.cjs')
-  context_payload = '请审查给定源码片段中的边界条件。'
+  context_payload = 'Review the edge cases in the given source snippet.'
   require_write = $false
 } | ConvertTo-Json -Compress
 
@@ -159,9 +164,9 @@ $request | node .\src\dispatch.cjs --dry-run --allow-claude --credits-off-confir
 $request | node .\src\dispatch.cjs --allow-claude --credits-off-confirmed --allow-agy
 ```
 
-### 4. 标准 JSON 回执示例
+### 4. Standard JSON receipts
 
-**外部节点完成（`completed`）：**
+**External node completed (`completed`):**
 
 ```json
 {
@@ -174,7 +179,7 @@ $request | node .\src\dispatch.cjs --allow-claude --credits-off-confirmed --allo
 }
 ```
 
-**写任务交接与释放（`handoff_required` -> `--finish`）：**
+**Write-task handoff and release (`handoff_required` -> `--finish`):**
 
 ```json
 {
@@ -196,38 +201,38 @@ $request | node .\src\dispatch.cjs --allow-claude --credits-off-confirmed --allo
 }
 ```
 
-主控在 worktree 完成修改并验收后，执行以下命令释放租约并审计修改范围：
+After the controller has made its edits in the worktree and accepted them, release the lease and audit the change scope with:
 
 ```bash
 node src/dispatch.cjs --finish 550e8400-e29b-41d4-a716-446655440000
 ```
 
-### 5. 运行离线单元测试
+### 5. Run the offline tests
 
 ```bash
 node --test tests/dispatch.test.cjs
 ```
 
-所有测试均在一次性临时目录中通过 mock 驱动运行，**不会**调用真实外部订阅 CLI，也**不会**消耗任何账号配额。
+All tests run in throwaway temporary directories against mock drivers. They do **not** call any real external subscription CLI and do **not** consume any account quota.
 
 ---
 
-## 免责声明与兼容边界（Disclaimer & Compatibility）
+## Disclaimer and compatibility
 
-使用本项目前，请仔细阅读以下条款与技术边界：
+Please read the following terms and technical boundaries before using this project:
 
-1. **账号与风控免责**：
-   - 本项目仅提供本地进程调度、参数校验与工作树隔离封装，**不包含**任何绕过认证、破解配额、伪造身份或突破速率限制的代码。
-   - 用户须自行确保所使用的订阅账号来源合法并遵守对应服务商的使用条款；因平台限流、封禁、风控策略调整或配额规则变更导致的任何损失，均由用户自行承担。
-2. **CLI 版本兼容性**：
-   - 本仓库驱动基于以下已验证的官方 CLI 版本编写：
-     - **Claude Code CLI**：`2.1.336`（支持 `2.1.x` 补丁系列）
-     - **AGY CLI**：`1.5.27`（支持 `1.5.x` 补丁系列）
-     - **Node.js**：`>= 20.0.0`
-   - 官方 CLI 升级后若调整命令行参数、`--output-format json` / `stream-json` 结构或 `/usage` 返回格式，驱动的严格版本检查将主动拦截并报错，届时需同步更新 `src/drivers/` 下对应驱动后方可使用。
-3. **输出质量不担保**：
-   - 本项目仅负责任务路由、上下文隔离与结果回执封装；实际推理准确性、代码生成质量与审查深度完全取决于用户所选用的底层订阅模型、任务拆解粒度及自定义协作规则，本项目不对跨模型组合的输出质量作任何统一担保。
-   - 任何外部节点返回的补丁或结论均应视为待验证输入，须由本地主控结合源码与实际测试完成二次证据验收。
+1. **Accounts and platform risk control**:
+   - This project only provides local process scheduling, argument validation and worktree isolation. It contains **no** code that bypasses authentication, cracks quotas, forges identity or evades rate limits.
+   - You are responsible for ensuring that the subscription accounts you use are obtained lawfully and that you comply with the relevant provider's terms of service. Any loss caused by rate limiting, bans, changes to risk-control policy or changes to quota rules is borne by you.
+2. **CLI version compatibility**:
+   - The drivers in this repository were written against these verified official CLI versions:
+     - **Claude Code CLI**: `2.1.336` (the `2.1.x` patch series is supported)
+     - **AGY CLI**: `1.5.27` (the `1.5.x` patch series is supported)
+     - **Node.js**: `>= 20.0.0`
+   - If an official CLI upgrade changes command-line arguments, the structure of `--output-format json` / `stream-json`, or the `/usage` response format, the drivers' strict version check will block the run and report an error. The matching driver under `src/drivers/` must then be updated before use.
+3. **No guarantee of output quality**:
+   - This project only handles task routing, context isolation and receipt packaging. Reasoning accuracy, code generation quality and review depth depend entirely on the underlying subscription models you choose, how finely you split tasks, and your own collaboration rules. The project makes no uniform guarantee about the output quality of any cross-model combination.
+   - Any patch or conclusion returned by an external node is to be treated as input awaiting verification. The local controller must complete a second-evidence acceptance against the source and real tests.
 
 ---
 
