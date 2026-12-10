@@ -66,7 +66,8 @@ signalbox/
 │   ├── local.example.json          # 本机路径与浏览器占位配置模板
 │   └── routing.example.json        # 通用路由链、超时与预算模式配置模板
 ├── docs/
-│   └── COLLABORATION-GUIDE.example.md  # 多代理协作规范与验收手册模板
+│   ├── COLLABORATION-GUIDE.example.md        # 多代理协作规范与验收手册模板（英文）
+│   └── COLLABORATION-GUIDE.example.zh-CN.md  # 同一模板的简体中文版
 ├── src/
 │   ├── dispatch.cjs                # 统一调度入口（并发槽、熔断、worktree 隔离）
 │   └── drivers/

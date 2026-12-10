@@ -68,7 +68,8 @@ signalbox/
 │   ├── local.example.json          # Template for local paths and browser placeholders
 │   └── routing.example.json        # Template for generic routing chains, timeouts and budget modes
 ├── docs/
-│   └── COLLABORATION-GUIDE.example.md  # Template for multi-agent collaboration and acceptance rules
+│   ├── COLLABORATION-GUIDE.example.md        # Template for multi-agent collaboration and acceptance rules (English)
+│   └── COLLABORATION-GUIDE.example.zh-CN.md  # Same template in Simplified Chinese
 ├── src/
 │   ├── dispatch.cjs                # Dispatch entry point (slots, circuit-breaking, worktree isolation)
 │   └── drivers/

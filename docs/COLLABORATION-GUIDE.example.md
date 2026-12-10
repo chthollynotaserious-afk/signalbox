@@ -1,49 +1,51 @@
-# 本地多代理协作手册（通用模板）
+# Local Multi-Agent Collaboration Guide (Generic Template)
 
-本手册用于规范本地主控（Controller，如 Codex）与外部第一方订阅 CLI（Claude、AGY）之间的协作边界、防额外扣费硬锁、并发上限以及 Git Worktree 验收流程。请复制为 `docs/COLLABORATION-GUIDE.md` 后按自身环境裁剪使用。
+**English** | [简体中文](COLLABORATION-GUIDE.example.zh-CN.md)
 
----
-
-## 1. 并发上限与派单原则
-
-- **跨进程并发上限（`2 + 1 + 1`）**：调度器强制限制最多同时运行 2 个本地主控写任务交接槽（`codex`）、1 个 `claude` 外部会话、1 个 `agy` 外部会话。
-- **最小上下文派单**：每次派单仅向外部节点发送完成任务所需的最小脱敏摘录，不发送凭据、个人隐私或无关业务数据。
-- **只读外部、写归本地**：外部 CLI 节点仅用于只读评审、方案分析或生成候选补丁；凡涉及 `require_write: true` 的写任务，一律交由本地主控在独立的 detached Git Worktree 中执行。
-- **失败收口**：同一试错路径连续两轮无进展时应停止该路径，保留检查点、最小复现与阻塞原因，避免无限重试消耗配额。
+This guide sets out the boundaries of collaboration between a local controller (for example Codex) and external first-party subscription CLIs (Claude, AGY): the hard lock against extra billing, concurrency limits, and the Git worktree acceptance flow. Copy it to `docs/COLLABORATION-GUIDE.md` and adapt it to your environment.
 
 ---
 
-## 2. 额度与防额外扣费规则
+## 1. Concurrency limits and dispatch principles
 
-1. **禁止隐式按量计费**：严禁擅自启用按量 API Key、第三方网关、Claude Extra Usage / 自动充值或 Google 积分回退。
-2. **Claude 派单确认**：调用方须先在账户侧确认 Usage credits 与自动充值均已关闭，再通过 `--credits-off-confirmed` 显式传入本次确认；否则驱动在 spawn 任何子进程前直接拒绝执行。
-3. **AGY 积分硬锁**：`agy-cli.cjs` 每次调用均生成临时会话配置，强制写入 `useG1Credits: false`、`toolPermission: "strict"`、`allowNonWorkspaceAccess: false`，并先读取 `/usage` 确认剩余订阅配额。
-4. **受限环境手动放行窗口**：若受限沙箱环境读取 AGY `/usage` 仅返回孤立的 `Access is denied`，操作者在人工核实订阅余量后，可临时将 `config/routing.json` 中的 `nodes.agy.manual_quota_override_until` 设为带时区的 ISO 时间戳；其余时间请保持 `null`。
-
----
-
-## 3. 预算模式（`budget_mode`）
-
-- **`normal`（默认）**：按 `config/routing.json` 中各 `intent` 定义的链顺序尝试节点，本地主控（`codex`）作为最终兜底。
-- **`conserve_codex`**：当主控剩余额度紧张时切换。此时 `deep_analysis` 与 `code_implement` 会保留主控预算（跳过自动兜底），并将 `agy` 纳入只读备选；若 `require_write: true` 则直接返回 `split_required`，提示先拆分为只读候选补丁再本地核验。
+- **Cross-process concurrency limit (`2 + 1 + 1`)**: the dispatcher allows at most 2 local-controller write-handoff slots (`codex`), 1 external `claude` session and 1 external `agy` session at the same time.
+- **Minimum-context dispatch**: each dispatch sends an external node only the smallest redacted excerpt needed for the task. Never send credentials, personal data or unrelated business data.
+- **External read-only, writes stay local**: external CLI nodes are used only for read-only review, analysis, or generating candidate patches. Any write task (`require_write: true`) is executed by the local controller in a separate detached Git worktree.
+- **Close out failures**: when the same trial path makes no progress for two consecutive rounds, stop it. Keep the checkpoint, a minimal reproduction and the blocking reason, rather than retrying without end and burning quota.
 
 ---
 
-## 4. 统一调度入口与二次证据验收
+## 2. Quota and extra-billing rules
 
-1. **预检与演练**：
-   - `--dry-run`：校验配置、输入格式与授权链，不占用实时并发槽，不调用外部 CLI。
-   - `--check`：对已授权的外部节点执行只读版本、认证与标志位预检，不提交推理内容。
-2. **工作树隔离与越界检查**：
-   - `require_write: true` 时，`dispatch.cjs` 会从当前 Git 仓库 `HEAD` 创建独立的 detached worktree（路径由 `SIGNALBOX_WORKTREE_ROOT` 或 `config/local.json` 的 `worktree_root` 指定）。
-   - 主控编辑完成后，必须运行 `node src/dispatch.cjs --finish <lease_token>` 释放租约并检查 `outside_scope`；若存在范围外修改，回执返回 `review_required` 与非零退出码。
-3. **二次证据验收**：
-   - 外部模型返回的文本均视为不可信外部输入，主控须对照本地源码、Git diff 与实际测试结果完成验收后再决定是否集成。
+1. **No implicit metered billing**: never enable a pay-per-use API key, a third-party gateway, Claude Extra Usage or auto-recharge, or a Google credits fallback on your own initiative.
+2. **Claude dispatch confirmation**: the caller must first confirm on the account side that both usage credits and auto-recharge are off, then pass that confirmation explicitly for this run with `--credits-off-confirmed`. Otherwise the driver refuses to run, before spawning any child process.
+3. **AGY credits hard lock**: on every call, `agy-cli.cjs` generates a temporary session config that forces `useG1Credits: false`, `toolPermission: "strict"` and `allowNonWorkspaceAccess: false`, and reads `/usage` first to confirm the remaining subscription quota.
+4. **Manual release window for restricted environments**: if a restricted sandbox reads AGY `/usage` and gets only an isolated `Access is denied`, the operator may, after verifying the subscription balance by hand, temporarily set `nodes.agy.manual_quota_override_until` in `config/routing.json` to an ISO timestamp with a time zone. At all other times keep it `null`.
 
 ---
 
-## 5. 故障恢复与可选浏览器验收
+## 3. Budget modes (`budget_mode`)
 
-- **超时清理**：节点超时后，Windows 通过 `taskkill /PID <pid> /T /F` 清理整棵进程树；Unix 通过 `SIGKILL` 终止子进程。仅在确认进程已彻底退出后才释放租约槽位，否则保持隔离（quarantine）等待人工核查 `leases/`。
-- **手动清锁**：切勿按时间批量清理锁目录；请先核对 `leases/*.json` 中的 `pid`、`task_id` 与 `started` 字段，确认无存活进程后再手动移除残留文件或空的 `.state-lock` 目录。
-- **可选浏览器验收占位**：如需结合本地浏览器进行端到端界面验收，请在 `config/local.json` 中配置独立的 `browser.profile_dir`、`browser.debug_port` 与 `browser.target_url`，并与日常工作浏览器配置彻底隔离。
+- **`normal` (default)**: nodes are tried in the order of the chain defined for each `intent` in `config/routing.json`, with the local controller (`codex`) as the final fallback.
+- **`conserve_codex`**: switch to this when the controller's remaining quota is tight. `deep_analysis` and `code_implement` then reserve the controller's budget (skipping the automatic fallback) and add `agy` as a read-only alternative. If `require_write: true`, the dispatcher returns `split_required` directly, asking you to split the work into read-only candidate patches first and verify them locally.
+
+---
+
+## 4. Single dispatch entry point and second-evidence acceptance
+
+1. **Pre-check and rehearsal**:
+   - `--dry-run`: validates the config, input format and authorization chain. It takes no live concurrency slot and calls no external CLI.
+   - `--check`: runs a read-only version, authentication and flag pre-check against the authorized external nodes. It submits no inference content.
+2. **Worktree isolation and out-of-scope check**:
+   - With `require_write: true`, `dispatch.cjs` creates a separate detached worktree from the current Git repository's `HEAD`. The path is set by `SIGNALBOX_WORKTREE_ROOT` or by `worktree_root` in `config/local.json`.
+   - After the controller finishes editing, it must run `node src/dispatch.cjs --finish <lease_token>` to release the lease and check `outside_scope`. If anything was modified outside the allowed scope, the receipt returns `review_required` and a non-zero exit code.
+3. **Second-evidence acceptance**:
+   - Any text returned by an external model is untrusted external input. The controller must check it against the local source, the Git diff and real test results before deciding whether to integrate it.
+
+---
+
+## 5. Failure recovery and optional browser acceptance
+
+- **Timeout cleanup**: when a node times out, Windows clears the whole process tree with `taskkill /PID <pid> /T /F`, and Unix terminates the child with `SIGKILL`. The lease slot is released only once the process is confirmed to have exited completely; otherwise it stays in quarantine until someone inspects `leases/` by hand.
+- **Manual lock clearing**: never clear the lock directory in bulk by age. First check the `pid`, `task_id` and `started` fields in `leases/*.json`, confirm no live process remains, and only then remove the leftover files or the empty `.state-lock` directory by hand.
+- **Optional browser acceptance placeholder**: for end-to-end UI acceptance with a local browser, configure a dedicated `browser.profile_dir`, `browser.debug_port` and `browser.target_url` in `config/local.json`, fully isolated from your everyday browser profile.
