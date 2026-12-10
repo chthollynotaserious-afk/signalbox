@@ -57,6 +57,7 @@ function fixture(t) {
   fs.mkdirSync(path.join(root, 'state'), { recursive: true });
   fs.copyFileSync(path.join(repoRoot, 'src', 'dispatch.cjs'), path.join(root, 'src', 'dispatch.cjs'));
   fs.copyFileSync(path.join(repoRoot, 'src', 'patch.cjs'), path.join(root, 'src', 'patch.cjs'));
+  fs.copyFileSync(path.join(repoRoot, 'src', 'wire.cjs'), path.join(root, 'src', 'wire.cjs'));
   fs.copyFileSync(path.join(repoRoot, 'config', 'routing.example.json'), path.join(root, 'config', 'routing.json'));
   return root;
 }
@@ -999,4 +1000,185 @@ console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype:
     assert.equal(res.code, 1);
     assert.equal(res.receipt.exit_reason, reason);
   }
+});
+
+// ---- wire protocol gate and relay pipeline (--chain) ----
+
+const wireMod = require(path.join(repoRoot, 'src', 'wire.cjs'));
+const okLine = (n, extra = 'f:src/a.js:+1/-0 v:P:1/1 e:- a:-') => `T${n} s:OK ${extra}`;
+
+function chainDriver(dir, node, body) {
+  // body receives `input` (prompt on stdin) and `n` (how many times this driver was started, 1-based)
+  const reply = node === 'claude'
+    ? "console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype: 'success', is_error: false, result: out } }));"
+    : "console.log(JSON.stringify({ exitCode: 0, status: 'SUCCESS', response: out }));";
+  fakeDriver(dir, node,
+    "const input = fs.readFileSync(0, 'utf8');\n" +
+    "const n = fs.readFileSync(path.join(__dirname, '..', '..', 'called-" + node + "'), 'utf8').length;\n" +
+    "fs.appendFileSync(path.join(__dirname, '..', '..', 'input-" + node + "-' + n), input);\n" +
+    'let out;\n' + body + '\n' + reply);
+}
+
+function chainRun(root, args, body = request) {
+  return run(root, args, body, { SIGNALBOX_ARTIFACT_DIR: path.join(root, 'artifacts') });
+}
+
+function leaseFiles(root) {
+  const dir = path.join(root, 'state', 'leases');
+  return fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+}
+
+test('wire gate accepts valid micro-tagged lines and rejects prose, fences and bad status', () => {
+  const good = ['T1 s:OK f:a.js:+1/-0 v:P:3/3 e:- a:-', 'T12 s:BLK f:- v:F:E1@t e:NF@entry_point a:x', 'T7\ts:OS f:- v:- e:OS@net a:-', 'T3 s:RTY f:- v:- e:- a:-  \n'];
+  for (const line of good) assert.equal(wireMod.parseWire(line).ok, true, line);
+  assert.equal(wireMod.parseWire('T1 s:OK f:a.js:+1/-0 v:P:3/3 e:- a:-').status, 'OK');
+  const bad = [
+    'Sure! Done.',
+    '```\nT1 s:OK f:- v:- e:- a:-\n```',
+    'T1 s:OK f:- v:- e:- a:-\nextra line',
+    'T1 s:OK f:-\nv:- e:- a:-',
+    'T1 s:DONE f:- v:- e:- a:-',
+    'T1 s:ok f:- v:- e:- a:-',
+    'T1 s:OK f:- v:- e:- ',
+    'T1 s:OK f:two words v:- e:- a:-',
+    '',
+    null,
+  ];
+  for (const text of bad) {
+    const r = wireMod.parseWire(text);
+    assert.equal(r.ok, false, String(text));
+    assert.equal(r.reason, 'INVALID_WIRE_FORMAT');
+  }
+  assert.equal(wireMod.WIRE_RE.test('T1 s:OK f:- v:- e:- a:-'), true);
+});
+
+test('wire gate retries once with RETRY_WIRE_ONLY, then blocks with e:SY@wire_gate', async () => {
+  const prompts = [];
+  const accepted = await wireMod.gate(async attempt => { prompts.push(attempt); return { output: attempt === 0 ? 'prose' : 'T1 s:OK f:- v:- e:- a:-' }; }, 1);
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.attempts, 2);
+  assert.deepEqual(prompts, [0, 1]);
+  let calls = 0;
+  const blocked = await wireMod.gate(async () => { calls++; return { output: 'still prose' }; }, 4);
+  assert.equal(calls, 2);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.kind, 'wire');
+  assert.equal(blocked.block, 'T4 s:BLK f:- v:- e:SY@wire_gate a:-');
+  assert.equal(wireMod.parseWire(blocked.block).status, 'BLK');
+  assert.match(wireMod.retryPrompt(1, false, 'CTX'), /^RETRY_WIRE_ONLY/);
+  let driverCalls = 0;
+  const driverFail = await wireMod.gate(async () => { driverCalls++; return { reason: 'timeout' }; }, 1);
+  assert.equal(driverCalls, 1);
+  assert.equal(driverFail.kind, 'driver');
+});
+
+test('--chain claude,agy relays the step-1 artifact path into step 2 and releases every lease', async t => {
+  const root = fixture(t);
+  chainDriver(root, 'claude', `if (!input.includes('AUTHORIZED_FIXTURE_TEXT')) process.exit(31);\nout = ${JSON.stringify(okLine(1))};`);
+  chainDriver(root, 'agy', `out = ${JSON.stringify(okLine(2, 'f:- v:P:1/1 e:- a:relay'))};`);
+  const { receipt: r, code } = await chainRun(root, [...flags, '--chain', 'claude,agy']);
+  checkReceipt(r);
+  assert.equal(code, 0, JSON.stringify(r));
+  assert.equal(r.status, 'completed');
+  assert.equal(r.node_used, 'agy');
+  assert.equal(r.output, okLine(2, 'f:- v:P:1/1 e:- a:relay'));
+  const artifact = path.join(root, 'artifacts', 'contract-test_step1.md');
+  assert.equal(fs.readFileSync(artifact, 'utf8'), okLine(1) + '\n');
+  assert.deepEqual(r.artifacts.map(a => [a.step, a.node, a.path]), [
+    [1, 'claude', artifact], [2, 'agy', path.join(root, 'artifacts', 'contract-test_step2.md')],
+  ]);
+  const agyInput = fs.readFileSync(path.join(root, 'input-agy-1'), 'utf8');
+  assert.ok(agyInput.includes(artifact), 'step 2 must receive the step-1 artifact path');
+  assert.ok(!agyInput.includes('AUTHORIZED_FIXTURE_TEXT'), 'step 2 context is the artifact path, not the original payload');
+  assert.deepEqual(leaseFiles(root), []);
+  assert.equal(fs.readFileSync(path.join(root, 'called-claude'), 'utf8'), '1');
+  assert.equal(fs.readFileSync(path.join(root, 'called-agy'), 'utf8'), '1');
+  const row = JSON.parse(fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim().split('\n').at(-1));
+  assert.deepEqual(row.decisions.map(d => [d.node, d.step, d.reason]), [['claude', 1, 'completed'], ['agy', 2, 'completed']]);
+});
+
+test('JSON stdin pipeline relays like --chain; conflicting or invalid specs fail closed', async t => {
+  const root = fixture(t);
+  chainDriver(root, 'claude', `out = ${JSON.stringify(okLine(1))};`);
+  chainDriver(root, 'agy', `out = ${JSON.stringify(okLine(2))};`);
+  const viaStdin = await chainRun(root, flags, { ...request, pipeline: ['claude', 'agy'] });
+  assert.equal(viaStdin.receipt.status, 'completed', JSON.stringify(viaStdin.receipt));
+  assert.deepEqual(leaseFiles(root), []);
+  for (const bad of [
+    { args: ['--chain', 'claude'], body: request },
+    { args: ['--chain', 'claude,codex'], body: request },
+    { args: ['--chain', 'claude,nope'], body: request },
+    { args: ['--chain', 'claude,agy'], body: { ...request, pipeline: ['agy', 'claude'] } },
+    { args: ['--chain', 'claude,agy'], body: { ...request, require_write: true } },
+    { args: ['--chain', 'claude,agy', '--check'], body: request },
+  ]) {
+    const { receipt: r, code } = await chainRun(root, [...flags, ...bad.args], bad.body);
+    assert.equal(code, 1, bad.args.join(' '));
+    assert.equal(r.status, 'failed');
+  }
+  const unauthorized = await chainRun(root, ['--allow-claude', '--credits-off-confirmed', '--chain', 'claude,agy']);
+  assert.equal(unauthorized.receipt.exit_reason, 'recipient_not_authorized');
+  assert.equal(unauthorized.receipt.failed_step.node, 'agy');
+  const dry = await chainRun(root, [...flags, '--dry-run', '--chain', 'claude,agy']);
+  assert.equal(dry.receipt.status, 'dry_run');
+  assert.equal(fs.readFileSync(path.join(root, 'called-claude'), 'utf8'), '1', 'only the first successful stdin run launched claude');
+});
+
+test('chain aborts on step-1 s:BLK without invoking step 2 and emits that step receipt', async t => {
+  const root = fixture(t);
+  const blk = 'T1 s:BLK f:- v:- e:NF@entry_point a:-';
+  chainDriver(root, 'claude', `out = ${JSON.stringify(blk)};`);
+  chainDriver(root, 'agy', "out = 'T2 s:OK f:- v:- e:- a:-';");
+  const { receipt: r, code } = await chainRun(root, [...flags, '--chain', 'claude,agy']);
+  checkReceipt(r);
+  assert.equal(code, 1);
+  assert.equal(r.status, 'chain_aborted');
+  assert.equal(r.exit_reason, 'step_blk');
+  assert.equal(r.node_used, 'claude');
+  assert.equal(r.output, blk);
+  assert.deepEqual(r.failed_step, { step: 1, node: 'claude', status: 'BLK', wire: blk });
+  assert.equal(fs.existsSync(path.join(root, 'called-agy')), false, 'step 2 must never run');
+  assert.equal(fs.existsSync(path.join(root, 'artifacts', 'contract-test_step1.md')), false);
+  assert.deepEqual(leaseFiles(root), []);
+});
+
+test('chain aborts on s:OS and s:RTY, and on a step-2 failure keeps the step-1 artifact', async t => {
+  for (const status of ['OS', 'RTY']) {
+    const root = fixture(t);
+    chainDriver(root, 'claude', `out = ${JSON.stringify(okLine(1))};`);
+    chainDriver(root, 'agy', `out = 'T2 s:${status} f:- v:- e:OS@x a:-';`);
+    const { receipt: r, code } = await chainRun(root, [...flags, '--chain', 'claude,agy']);
+    assert.equal(code, 1);
+    assert.equal(r.exit_reason, 'step_' + status.toLowerCase());
+    assert.equal(r.failed_step.step, 2);
+    assert.equal(r.failed_step.status, status);
+    assert.equal(r.artifacts.length, 1);
+    assert.deepEqual(leaseFiles(root), []);
+  }
+});
+
+test('chain wire gate: one RETRY_WIRE_ONLY retry recovers, a second invalid reply halts with e:SY@wire_gate', async t => {
+  const recover = fixture(t);
+  chainDriver(recover, 'claude', `out = n === 1 ? 'Here is my analysis in prose.' : ${JSON.stringify(okLine(1))};`);
+  chainDriver(recover, 'agy', `out = ${JSON.stringify(okLine(2))};`);
+  const ok = await chainRun(recover, [...flags, '--chain', 'claude,agy']);
+  assert.equal(ok.receipt.status, 'completed', JSON.stringify(ok.receipt));
+  assert.equal(fs.readFileSync(path.join(recover, 'called-claude'), 'utf8'), '11');
+  assert.doesNotMatch(fs.readFileSync(path.join(recover, 'input-claude-1'), 'utf8'), /RETRY_WIRE_ONLY/);
+  const retryInput = fs.readFileSync(path.join(recover, 'input-claude-2'), 'utf8');
+  assert.match(retryInput, /\nRETRY_WIRE_ONLY: /);
+  assert.ok(retryInput.includes('AUTHORIZED_FIXTURE_TEXT'));
+  assert.deepEqual(leaseFiles(recover), []);
+
+  const halt = fixture(t);
+  chainDriver(halt, 'claude', "out = '```\\nT1 s:OK f:- v:- e:- a:-\\n```';");
+  chainDriver(halt, 'agy', `out = ${JSON.stringify(okLine(2))};`);
+  const { receipt: r, code } = await chainRun(halt, [...flags, '--chain', 'claude,agy']);
+  assert.equal(code, 1);
+  assert.equal(r.status, 'chain_aborted');
+  assert.equal(r.exit_reason, 'wire_gate');
+  assert.deepEqual(r.failed_step, { step: 1, node: 'claude', status: 'INVALID_WIRE_FORMAT', wire: 'T1 s:BLK f:- v:- e:SY@wire_gate a:-' });
+  assert.equal(fs.readFileSync(path.join(halt, 'called-claude'), 'utf8'), '11', 'at most one retry');
+  assert.equal(fs.existsSync(path.join(halt, 'called-agy')), false);
+  assert.deepEqual(leaseFiles(halt), []);
 });
