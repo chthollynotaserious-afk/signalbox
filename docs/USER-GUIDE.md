@@ -20,7 +20,7 @@ Three parties are involved:
 
 Two rules explain most of what you will see:
 
-- **External nodes are read-only.** A request with `require_write: true` is never sent to `claude` or `agy`. It is handed back to the local controller in an isolated worktree.
+- **External nodes are read-only.** A request with `require_write: true` is never sent to `claude` or `agy`. It is handed back to the local controller in an isolated worktree. To get code out of an external node anyway, ask for a reviewable patch with `deliver_patch` (section 6b).
 - **The default answer is no.** If signalbox cannot confirm that a run is authorized and free of extra billing, it skips that node and says why.
 
 ---
@@ -67,6 +67,8 @@ On PowerShell, build the request as a string and pipe it, as shown in the README
 | `context_payload` | string | The text sent to the node. Must be non-empty and at most 512 KiB. Send the smallest redacted excerpt that does the job. |
 | `require_write` | boolean | `true` if the task must change files. External nodes are then skipped. |
 | `allowed_paths` | string array | Repo-relative paths the task may touch, with `/` separators, at most 128 entries. Must be non-empty when `require_write` is `true`. Paths such as `.git` are rejected. |
+
+| `deliver_patch` | boolean, optional | `true` asks the external node to answer with a patch you can review (see [section 6b](#6b-patch-delivery-from-external-nodes)). Needs a non-empty `allowed_paths` and `require_write: false`, otherwise `invalid_patch_request`. |
 
 The whole request must stay under 1 MiB.
 
@@ -153,6 +155,30 @@ Skips are recorded per node in the trace. The usual reasons:
 5. Bring the accepted changes into your main branch yourself, with your usual Git workflow.
 
 Keep the token safe: `unknown_lease` means no active lease matches it.
+
+---
+
+## 6b. Patch delivery from external nodes
+
+External nodes stay read-only, but they can still hand you code. Send a normal read-only request with `"deliver_patch": true` and the files it may change in `allowed_paths`:
+
+```bash
+echo '{"task_id":"fix-001","intent":"code_review","allowed_paths":["src/dispatch.cjs"],"context_payload":"Fix the off-by-one in ...","require_write":false,"deliver_patch":true}' | node src/dispatch.cjs --allow-claude --credits-off-confirmed
+```
+
+signalbox tells the node to reply with one unified diff, then **applies it inside a throwaway detached worktree** and audits what really changed against `allowed_paths`. Nothing is ever applied to your main checkout. The receipt carries the verdict in `artifacts[0]`:
+
+| Field | Meaning |
+| --- | --- |
+| `type` | Always `"patch"`. |
+| `valid` | `true` only if the patch applied cleanly, changed at least one file, and stayed inside `allowed_paths`. |
+| `patch` / `sha256` | The extracted diff text and its hash. |
+| `files` / `stat` / `outside_scope` | What the patch changed, a `git diff --stat`, and any path outside `allowed_paths`. |
+| `base` | The `HEAD` commit the patch was checked against. |
+
+When `valid` is `true` the status is `completed`. Otherwise the status is `patch_rejected` (exit code 1) and `exit_reason` says why: `no_patch_found`, `apply_failed`, `outside_scope`, `empty_patch`, `patch_too_large`, `too_many_files`, or an unsupported shape (`unsupported_rename_or_copy`, `unsupported_binary`, `unsupported_file_mode`, `unsupported_path_quoting`). The node's raw answer is still in `output`.
+
+Verifying is your controller's job, not signalbox's: re-run your tests on the candidate patch, then apply it yourself (for example `git apply`). A valid artifact means "applies cleanly and stays in scope", not "correct". Fallback does not re-ask another node after a rejected patch; your controller decides what to do next. Patches that rename, copy, or change binary files, symlinks, or submodules are refused outright, and CRLF-mangled diffs usually fail with `apply_failed`.
 
 ---
 

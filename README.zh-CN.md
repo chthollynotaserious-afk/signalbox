@@ -75,6 +75,7 @@ signalbox/
 │   └── USER-GUIDE.zh-CN.md                   # 同一指南的简体中文版
 ├── src/
 │   ├── dispatch.cjs                # 统一调度入口（并发槽、熔断、worktree 隔离）
+│   ├── patch.cjs                   # 补丁交付辅助（提取并预检 unified diff）
 │   └── drivers/
 │       ├── agy-cli.cjs             # AGY CLI 封装驱动
 │       └── claude-cli.cjs          # Claude Code CLI 封装驱动
