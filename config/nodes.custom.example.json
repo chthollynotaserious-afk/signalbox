@@ -1,0 +1,45 @@
+{
+  "custom_nodes": {
+    "workbuddy": {
+      "driver": "generic-cli",
+      "command": "_UNVERIFIED_WORKBUDDY_BIN_",
+      "args_template": [
+        "_UNVERIFIED_HEADLESS_FLAG_",
+        "{{prompt}}"
+      ],
+      "prompt_mode": "arg",
+      "slots": 1,
+      "billing_guard": {
+        "require_confirmed_flag": true,
+        "strip_env_keys": [
+          "OPENAI_API_KEY",
+          "ANTHROPIC_API_KEY",
+          "DEEPSEEK_API_KEY",
+          "GEMINI_API_KEY",
+          "GOOGLE_API_KEY"
+        ]
+      },
+      "extract_last_fence": true
+    },
+    "zcode": {
+      "driver": "generic-cli",
+      "command": "_UNVERIFIED_ZCODE_BIN_",
+      "args_template": [
+        "_UNVERIFIED_HEADLESS_FLAG_"
+      ],
+      "prompt_mode": "stdin",
+      "slots": 1,
+      "billing_guard": {
+        "require_confirmed_flag": true,
+        "strip_env_keys": [
+          "OPENAI_API_KEY",
+          "ANTHROPIC_API_KEY",
+          "DEEPSEEK_API_KEY",
+          "GEMINI_API_KEY",
+          "GOOGLE_API_KEY"
+        ]
+      },
+      "extract_last_fence": true
+    }
+  }
+}

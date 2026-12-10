@@ -435,3 +435,216 @@ console.log(JSON.stringify({ exitCode: 0, stdoutJson: { type: 'result', subtype:
     assert.equal(overLimit.receipt.exit_reason, 'unsafe_limits');
   }
 });
+
+test('generic-cli enforces _UNVERIFIED_ guard, billing_guard, worktree lock, env stripping, arg/stdin modes, and extract_last_fence', async t => {
+  const genericDriver = require(path.join(repoRoot, 'src', 'drivers', 'generic-cli.cjs'));
+  const exampleCustom = JSON.parse(fs.readFileSync(path.join(repoRoot, 'config', 'nodes.custom.example.json'), 'utf8'));
+
+  // 1. Direct contract checks on config/nodes.custom.example.json (workbuddy & zcode)
+  for (const name of ['workbuddy', 'zcode']) {
+    assert.throws(() => genericDriver.validateNodeConfig(exampleCustom.custom_nodes[name]), /_UNVERIFIED_/);
+  }
+  assert.throws(() => genericDriver.validateNodeConfig({
+    driver: 'generic-cli',
+    command: process.execPath,
+    args_template: ['{{prompt}}'],
+    prompt_mode: 'arg',
+    billing_guard: { require_confirmed_flag: false, strip_env_keys: [] },
+  }), /require_confirmed_flag must be true/);
+  assert.throws(() => genericDriver.runGenericNode({
+    driver: 'generic-cli',
+    command: process.execPath,
+    args_template: ['{{prompt}}'],
+    prompt_mode: 'arg',
+    billing_guard: { require_confirmed_flag: true, strip_env_keys: [] },
+  }, {
+    prompt: 'hello',
+    workdir: repoRoot,
+    creditsOffConfirmed: false,
+  }), /--credits-off-confirmed/);
+  assert.throws(() => genericDriver.assertDetachedWorktree(repoRoot), /detached Git worktree/);
+
+  // 2. End-to-end dispatch via dispatch.cjs using offline mock Node scripts in a temp git repo
+  const root = fixture(t);
+  fs.copyFileSync(path.join(repoRoot, 'src', 'drivers', 'generic-cli.cjs'), path.join(root, 'src', 'drivers', 'generic-cli.cjs'));
+  const git = args => assert.equal(spawnSync('git', args, { cwd: root }).status, 0);
+  git(['init', '-q']);
+  fs.writeFileSync(path.join(root, 'sample.txt'), 'base\n');
+  git(['add', 'sample.txt']);
+  git(['-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'base']);
+
+  const argMock = path.join(root, 'mock-arg.cjs');
+  fs.writeFileSync(argMock, `
+const fs = require('node:fs');
+const path = require('node:path');
+const out = {
+  cwd: process.cwd(),
+  gitFile: fs.statSync(path.join(process.cwd(), '.git')).isFile(),
+  argPrompt: process.argv[2] || '',
+  keys: [process.env.OPENAI_API_KEY, process.env.ANTHROPIC_API_KEY, process.env.DEEPSEEK_API_KEY],
+};
+fs.writeFileSync(${JSON.stringify(path.join(root, 'arg-observed.json'))}, JSON.stringify(out));
+console.log('Preamble\\n\`\`\`js\\noldFence();\\n\`\`\`\\nMore chatter\\n\`\`\`diff\\n--- a/sample.txt\\n+++ b/sample.txt\\n\`\`\`\\nTrailing note');
+`);
+
+  const stdinMock = path.join(root, 'mock-stdin.cjs');
+  fs.writeFileSync(stdinMock, `
+const fs = require('node:fs');
+const path = require('node:path');
+const stdinPrompt = fs.readFileSync(0, 'utf8');
+const out = {
+  cwd: process.cwd(),
+  gitFile: fs.statSync(path.join(process.cwd(), '.git')).isFile(),
+  stdinPrompt,
+  keys: [process.env.OPENAI_API_KEY, process.env.ANTHROPIC_API_KEY, process.env.DEEPSEEK_API_KEY],
+};
+fs.writeFileSync(${JSON.stringify(path.join(root, 'stdin-observed.json'))}, JSON.stringify(out));
+console.log('RAW_STDIN_OK');
+`);
+
+  const customCfgPath = path.join(root, 'config', 'nodes.custom.json');
+  fs.writeFileSync(customCfgPath, JSON.stringify({
+    custom_nodes: {
+      'custom-arg': {
+        driver: 'generic-cli',
+        command: process.execPath,
+        args_template: [argMock, '{{prompt}}'],
+        prompt_mode: 'arg',
+        slots: 1,
+        billing_guard: {
+          require_confirmed_flag: true,
+          strip_env_keys: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'DEEPSEEK_API_KEY'],
+        },
+        extract_last_fence: true,
+      },
+      'custom-stdin': {
+        driver: 'generic-cli',
+        command: process.execPath,
+        args_template: [stdinMock],
+        prompt_mode: 'stdin',
+        slots: 1,
+        billing_guard: {
+          require_confirmed_flag: true,
+          strip_env_keys: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'DEEPSEEK_API_KEY'],
+        },
+        extract_last_fence: false,
+      },
+      'unverified-node': {
+        driver: 'generic-cli',
+        command: process.execPath,
+        args_template: ['_UNVERIFIED_HEADLESS_FLAG_'],
+        prompt_mode: 'stdin',
+        slots: 1,
+        billing_guard: { require_confirmed_flag: true, strip_env_keys: ['OPENAI_API_KEY'] },
+        extract_last_fence: true,
+      },
+    },
+  }));
+
+  const routingPath = path.join(root, 'config', 'routing.json');
+  const routing = JSON.parse(fs.readFileSync(routingPath, 'utf8'));
+  routing.intents.quick_check = ['custom-arg', 'codex'];
+  routing.intents.code_review = ['unverified-node', 'custom-stdin', 'codex'];
+  fs.writeFileSync(routingPath, JSON.stringify(routing));
+
+  const extraEnv = {
+    SIGNALBOX_CUSTOM_NODES_CONFIG: customCfgPath,
+    OPENAI_API_KEY: 'sk-test-openai',
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+    DEEPSEEK_API_KEY: 'sk-ds-test',
+  };
+
+  // Arg mode + extract_last_fence + env stripping + detached worktree lock
+  const resArg = await run(root, ['--allow-node', 'custom-arg', '--credits-off-confirmed'], { ...request, intent: 'quick_check' }, extraEnv);
+  assert.equal(resArg.code, 0);
+  assert.equal(resArg.receipt.node_used, 'custom-arg');
+  assert.equal(resArg.receipt.output, '--- a/sample.txt\n+++ b/sample.txt');
+  const argObs = JSON.parse(fs.readFileSync(path.join(root, 'arg-observed.json'), 'utf8'));
+  assert.equal(argObs.gitFile, true);
+  assert.notEqual(path.resolve(argObs.cwd), path.resolve(root));
+  assert.equal(path.relative(path.join(root, 'trees'), argObs.cwd).startsWith('..'), false);
+  assert.match(argObs.argPrompt, /AUTHORIZED_FIXTURE_TEXT$/);
+  assert.deepEqual(argObs.keys, [null, null, null]);
+  assert.equal(fs.existsSync(argObs.cwd), false);
+
+  // Unverified node rejected before spawn + falls back to stdin custom node
+  const resStdin = await run(root, ['--allow-custom', '--credits-off-confirmed'], { ...request, intent: 'code_review' }, extraEnv);
+  assert.equal(resStdin.code, 0);
+  assert.equal(resStdin.receipt.node_used, 'custom-stdin');
+  assert.equal(resStdin.receipt.fallback_triggered, true);
+  assert.equal(resStdin.receipt.output, 'RAW_STDIN_OK');
+  const stdinObs = JSON.parse(fs.readFileSync(path.join(root, 'stdin-observed.json'), 'utf8'));
+  assert.equal(stdinObs.gitFile, true);
+  assert.match(stdinObs.stdinPrompt, /AUTHORIZED_FIXTURE_TEXT$/);
+  assert.deepEqual(stdinObs.keys, [null, null, null]);
+  assert.equal(fs.existsSync(stdinObs.cwd), false);
+
+  const traceRows = fs.readFileSync(findFiles(root, /\.jsonl$/)[0], 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(traceRows[1].decisions[0].reason, 'unverified_node_config');
+});
+
+test('--json-stdin entry point outputs single-line structured JSON receipt', async t => {
+  const root = fixture(t);
+  fakeDriver(root, 'claude', claudeOK);
+  const child = spawn(process.execPath, [path.join(root, 'src', 'dispatch.cjs'), '--json-stdin', ...flags], {
+    cwd: root,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      SIGNALBOX_STATE_DIR: path.join(root, 'state'),
+      SIGNALBOX_WORKTREE_ROOT: path.join(root, 'trees'),
+      SIGNALBOX_ROUTING_CONFIG: path.join(root, 'config', 'routing.json'),
+      SIGNALBOX_LOCAL_CONFIG: path.join(root, 'config', 'local.json'),
+      SIGNALBOX_AGY_SETTINGS_DIR: path.join(root, 'empty-settings'),
+    },
+  });
+  let stdout = '';
+  child.stdout.on('data', part => { stdout += part; });
+  child.stdin.end(JSON.stringify(request));
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', resolve);
+  });
+  assert.equal(code, 0);
+  const lines = stdout.trim().split(/\r?\n/);
+  assert.equal(lines.length, 1);
+  const r = JSON.parse(lines[0]);
+  checkReceipt(r);
+  assert.equal(r.status, 'completed');
+  assert.equal(r.node_used, 'claude');
+
+  const conflict = await run(root, ['--json-stdin', '--finish', '550e8400-e29b-41d4-a716-446655440000']);
+  assert.equal(conflict.code, 1);
+  assert.equal(conflict.receipt.exit_reason, 'invalid_flags');
+});
+
+test('orchestrator_rate_limit returns quota_guard_tripped once hourly cap is reached', async t => {
+  const root = fixture(t);
+  const file = path.join(root, 'config', 'routing.json');
+  const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+  c.orchestrator_rate_limit = { enabled: true, max_dispatches_per_hour: 2 };
+  fs.writeFileSync(file, JSON.stringify(c));
+  fakeDriver(root, 'claude', claudeOK);
+
+  for (let i = 0; i < 2; i++) {
+    const res = await run(root, ['--json-stdin', ...flags]);
+    assert.equal(res.code, 0);
+    assert.equal(res.receipt.status, 'completed');
+  }
+  const tripped = await run(root, ['--json-stdin', ...flags]);
+  assert.equal(tripped.code, 1);
+  assert.equal(tripped.receipt.status, 'quota_guard_tripped');
+  assert.equal(tripped.receipt.exit_reason, 'orchestrator_rate_limit_exceeded');
+  assert.equal(fs.readFileSync(path.join(root, 'called-claude'), 'utf8'), '11');
+
+  // Dry-run does not trip or consume rate budget
+  const dry = await run(root, ['--json-stdin', '--dry-run', ...flags]);
+  assert.equal(dry.code, 0);
+  assert.equal(dry.receipt.status, 'dry_run');
+
+  // Malformed rate limit fails closed
+  fs.writeFileSync(file, JSON.stringify({ ...c, orchestrator_rate_limit: { enabled: true, max_dispatches_per_hour: 0 } }));
+  const invalid = await run(root, flags);
+  assert.equal(invalid.code, 1);
+  assert.equal(invalid.receipt.exit_reason, 'invalid_rate_limit');
+});

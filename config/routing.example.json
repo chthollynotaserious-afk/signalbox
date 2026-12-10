@@ -9,6 +9,10 @@
     "max_per_session": 1,
     "allow_unbounded": false
   },
+  "orchestrator_rate_limit": {
+    "enabled": false,
+    "max_dispatches_per_hour": 30
+  },
   "timeout_ms": {
     "code_review": 240000,
     "quick_check": 240000,

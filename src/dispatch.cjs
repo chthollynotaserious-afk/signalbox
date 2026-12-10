@@ -33,10 +33,12 @@ const caps = { codex: 2, claude: 1, agy: 1 };
 const state = expandHome(process.env.SIGNALBOX_STATE_DIR || localConfig.state_dir || path.join(os.homedir(), '.signalbox', 'state'));
 const treeRoot = expandHome(process.env.SIGNALBOX_WORKTREE_ROOT || localConfig.worktree_root || path.join(os.homedir(), '.signalbox', 'worktrees'));
 const routingFile = expandHome(process.env.SIGNALBOX_ROUTING_CONFIG || path.resolve(__dirname, '..', 'config', 'routing.json'));
+const customNodesFile = expandHome(process.env.SIGNALBOX_CUSTOM_NODES_CONFIG || localConfig.custom_nodes_config || path.resolve(__dirname, '..', 'config', 'nodes.custom.json'));
 
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 const tokenPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/;
+const customNodeNamePattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 function fail(reason) { throw new Error(reason); }
 function check(ok, reason) { if (!ok) fail(reason); }
@@ -88,11 +90,55 @@ function applySubagentPolicy(payload, policy) {
   return `[signalbox subagent_policy: mode=capped, max_per_session=${policy.max_per_session} — ${rule}]\n\n${payload}`;
 }
 
+function validateRateLimit(raw) {
+  if (raw === undefined) return { enabled: false, max_dispatches_per_hour: 30 };
+  check(raw && typeof raw === 'object' && !Array.isArray(raw), 'invalid_rate_limit');
+  check(typeof raw.enabled === 'boolean', 'invalid_rate_limit');
+  check(Number.isInteger(raw.max_dispatches_per_hour) && raw.max_dispatches_per_hour > 0 && raw.max_dispatches_per_hour <= 10000, 'invalid_rate_limit');
+  return { enabled: raw.enabled, max_dispatches_per_hour: raw.max_dispatches_per_hour };
+}
+
+function loadCustomNodes(inlineNodes) {
+  let fileMap = {};
+  if (fs.existsSync(customNodesFile)) {
+    let parsed;
+    try { parsed = JSON.parse(fs.readFileSync(customNodesFile, 'utf8').replace(/^\uFEFF/, '')); }
+    catch { fail('invalid_custom_nodes_config'); }
+    check(parsed && typeof parsed === 'object' && !Array.isArray(parsed), 'invalid_custom_nodes_config');
+    fileMap = Object.hasOwn(parsed, 'custom_nodes') ? parsed.custom_nodes : parsed;
+    check(fileMap && typeof fileMap === 'object' && !Array.isArray(fileMap), 'invalid_custom_nodes_config');
+  }
+  if (inlineNodes !== undefined) {
+    check(inlineNodes && typeof inlineNodes === 'object' && !Array.isArray(inlineNodes), 'invalid_custom_node');
+  }
+  const merged = { ...fileMap, ...(inlineNodes ?? {}) };
+  const result = {};
+  for (const [name, def] of Object.entries(merged)) {
+    check(customNodeNamePattern.test(name) && !Object.hasOwn(caps, name), 'invalid_custom_node');
+    check(def && typeof def === 'object' && !Array.isArray(def), 'invalid_custom_node');
+    check(def.driver === undefined || def.driver === 'generic-cli', 'invalid_custom_node');
+    const slots = def.slots ?? 1;
+    check(Number.isInteger(slots) && slots >= 1 && slots <= 2, 'invalid_custom_node');
+    result[name] = { ...def, driver: 'generic-cli', slots };
+  }
+  return result;
+}
+
+function isKnownNode(node, c) {
+  return Object.hasOwn(caps, node) || Boolean(c?.custom_nodes && Object.hasOwn(c.custom_nodes, node));
+}
+
+function slotCap(node, c) {
+  return Object.hasOwn(caps, node) ? caps[node] : (c?.custom_nodes?.[node]?.slots ?? 1);
+}
+
 function config() {
   check(fs.existsSync(routingFile), 'missing_routing_config');
   const c = read(routingFile);
   for (const [n, v] of Object.entries(caps)) check(c.limits[n] === v, 'unsafe_limits');
   c.subagent_policy = validateSubagentPolicy(c.subagent_policy);
+  c.orchestrator_rate_limit = validateRateLimit(c.orchestrator_rate_limit);
+  c.custom_nodes = loadCustomNodes(c.custom_nodes);
   check(['normal', 'conserve_codex'].includes(c.budget_mode), 'invalid_budget_mode');
   for (const intent of Object.keys(c.intents)) {
     const limit = c.timeout_ms[intent];
@@ -121,7 +167,7 @@ function config() {
     check(
       Array.isArray(chain) &&
       chain.at(-1) === 'codex' &&
-      chain.every(n => Object.hasOwn(caps, n)) &&
+      chain.every(n => isKnownNode(n, c)) &&
       new Set(chain).size === chain.length,
       'invalid_chain'
     );
@@ -146,23 +192,24 @@ function validate(t, c) {
   check(!t.require_write || t.allowed_paths.length > 0, 'empty_write_scope');
 }
 
-function health() {
+function health(c) {
   const file = path.join(state, 'node-health.json');
   if (!fs.existsSync(file)) atomic(file, {});
   const h = read(file);
   check(h && typeof h === 'object' && !Array.isArray(h), 'invalid_health');
   for (const [n, v] of Object.entries(h)) {
-    check(Object.hasOwn(caps, n) && Number.isSafeInteger(v?.until) && typeof v.reason === 'string', 'invalid_health');
+    check(isKnownNode(n, c) && Number.isSafeInteger(v?.until) && typeof v.reason === 'string', 'invalid_health');
   }
   return h;
 }
 
-function acquire(node, t) {
-  const h = health();
+function acquire(node, t, c) {
+  const h = health(c);
   if (h[node]?.until > Date.now()) return { reason: 'cooldown' };
   const dir = path.join(state, 'leases');
   fs.mkdirSync(dir, { recursive: true });
-  for (let i = 0; i < caps[node]; i++) {
+  const maxSlots = slotCap(node, c);
+  for (let i = 0; i < maxSlots; i++) {
     const file = path.join(dir, node + '-' + i + '.json');
     if (fs.existsSync(file)) continue;
     const data = { node, token: randomUUID(), task_id: t.task_id, pid: process.pid, started: new Date().toISOString() };
@@ -175,6 +222,23 @@ function acquire(node, t) {
 function release(lease) {
   check(read(lease.file).token === lease.data.token, 'lease_owner_mismatch');
   fs.unlinkSync(lease.file);
+}
+
+function consumeHourlyRateLimit(limit) {
+  const file = path.join(state, 'orchestrator-rate.json');
+  if (!fs.existsSync(file)) atomic(file, { timestamps: [] });
+  const data = read(file);
+  check(data && typeof data === 'object' && !Array.isArray(data) && Array.isArray(data.timestamps), 'invalid_rate_limit_state');
+  const now = Date.now();
+  const cutoff = now - 3600000;
+  const recent = data.timestamps.filter(ts => Number.isSafeInteger(ts) && ts > cutoff && ts <= now + 60000);
+  if (recent.length >= limit.max_dispatches_per_hour) {
+    atomic(file, { timestamps: recent });
+    return { allowed: false, count: recent.length };
+  }
+  recent.push(now);
+  atomic(file, { timestamps: recent });
+  return { allowed: true, count: recent.length };
 }
 
 function git(cwd, args) {
@@ -195,6 +259,18 @@ function allocateTree(root = treeRoot) {
   return { worktree: dir, base };
 }
 
+function removeTree(worktreeDir) {
+  if (!worktreeDir) return;
+  try {
+    const commonDir = git(worktreeDir, ['rev-parse', '--git-common-dir']);
+    const repo = path.resolve(worktreeDir, commonDir, '..');
+    git(repo, ['worktree', 'remove', '--force', worktreeDir]);
+  } catch {
+    try { fs.rmSync(worktreeDir, { recursive: true, force: true }); } catch {}
+  }
+  try { fs.rmdirSync(path.dirname(worktreeDir)); } catch {}
+}
+
 function diff(tree, allowed) {
   const changed = git(tree.worktree, ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', tree.base, '--']).split('\0').filter(Boolean);
   const added = git(tree.worktree, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean);
@@ -208,16 +284,35 @@ function diff(tree, allowed) {
   };
 }
 
-function driver(node, c, input, probe, timeout) {
+function driver(node, c, input, probe, timeout, workdir = null) {
+  const isCustom = Boolean(c.custom_nodes && Object.hasOwn(c.custom_nodes, node));
   const isClaude = node === 'claude';
-  const file = path.join('drivers', isClaude ? 'claude-cli.cjs' : 'agy-cli.cjs');
-  const { model, effort } = c.nodes[node];
-  const args = [path.join(__dirname, file), '--model', model, '--effort', effort];
-  args.push('--dispatch-timeout-ms', String(timeout));
-  const override = c.nodes.agy.manual_quota_override_until;
-  if (!isClaude && Date.parse(override) > Date.now()) args.push('--manual-quota-override-until', override);
-  if (probe) args.push('--check');
-  else if (isClaude) args.push('--credits-off-confirmed');
+  const file = path.join('drivers', isCustom ? 'generic-cli.cjs' : (isClaude ? 'claude-cli.cjs' : 'agy-cli.cjs'));
+  let args;
+  let tmpCfg = null;
+  let model, effort, override;
+  if (isCustom) {
+    tmpCfg = path.join(os.tmpdir(), 'signalbox-node-' + randomUUID() + '.json');
+    fs.writeFileSync(tmpCfg, JSON.stringify(c.custom_nodes[node]), { mode: 0o600 });
+    args = [path.join(__dirname, file), '--config-file', tmpCfg, '--dispatch-timeout-ms', String(timeout)];
+    if (workdir) args.push('--workdir', workdir);
+    if (probe) args.push('--check');
+    else args.push('--credits-off-confirmed');
+  } else {
+    ({ model, effort } = c.nodes[node]);
+    args = [path.join(__dirname, file), '--model', model, '--effort', effort];
+    args.push('--dispatch-timeout-ms', String(timeout));
+    override = c.nodes.agy.manual_quota_override_until;
+    if (!isClaude && Date.parse(override) > Date.now()) args.push('--manual-quota-override-until', override);
+    if (probe) args.push('--check');
+    else if (isClaude) args.push('--credits-off-confirmed');
+  }
+  const cleanupTmp = () => {
+    if (tmpCfg) {
+      try { fs.unlinkSync(tmpCfg); } catch {}
+      tmpCfg = null;
+    }
+  };
   return new Promise(resolve => {
     const child = spawn(process.execPath, args, {
       cwd: __dirname, windowsHide: true, detached: process.platform !== 'win32', stdio: 'pipe',
@@ -243,6 +338,7 @@ function driver(node, c, input, probe, timeout) {
       }
       if (!treeKilled) {
         child.kill();
+        cleanupTmp();
         resolve({ reason, code: null, quarantine: true });
       }
     }
@@ -255,9 +351,10 @@ function driver(node, c, input, probe, timeout) {
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', s => collect(s, true)); child.stderr.on('data', s => collect(s, false));
     child.stdin.on('error', () => {});
-    child.on('error', () => { clearTimeout(timer); resolve({ reason: 'spawn_failed', code: null }); });
+    child.on('error', () => { clearTimeout(timer); cleanupTmp(); resolve({ reason: 'spawn_failed', code: null }); });
     child.on('close', async code => {
       clearTimeout(timer);
+      cleanupTmp();
       if (stopped) {
         let gone = false;
         const target = process.platform === 'win32' ? child.pid : -child.pid;
@@ -272,26 +369,37 @@ function driver(node, c, input, probe, timeout) {
         return resolve({ code, reason: stopped, quarantine: !reclaimed, reclaimed });
       }
       let r; try { r = JSON.parse(stdout); } catch {}
-      if (probe && code === 0 && r?.model === model && r.effort === effort && typeof r.cliVersion === 'string') {
-        const passed = isClaude
-          ? r.loggedIn === true && r.authMethod === 'claude.ai' && r.apiProvider === 'firstParty' && r.subscriptionType === 'pro'
-          : r.status === 'SUCCESS' && (
-            r.quota?.some(g => g.remaining?.some(b => b.fraction > 0)) ||
-            (override && r.manualQuotaOverrideUntil === override && Date.parse(override) > Date.now())
-          );
-        if (passed) return resolve({ code, output: r, override: r.manualQuotaOverrideUntil });
+      if (isCustom) {
+        if (probe && code === 0 && r?.status === 'SUCCESS') return resolve({ code, output: r });
+        if (!probe && code === 0 && r?.exitCode === 0 && r?.status === 'SUCCESS' && typeof r.response === 'string' && r.response.trim()) {
+          return resolve({ code, output: r.response });
+        }
+      } else {
+        if (probe && code === 0 && r?.model === model && r.effort === effort && typeof r.cliVersion === 'string') {
+          const passed = isClaude
+            ? r.loggedIn === true && r.authMethod === 'claude.ai' && r.apiProvider === 'firstParty' && r.subscriptionType === 'pro'
+            : r.status === 'SUCCESS' && (
+              r.quota?.some(g => g.remaining?.some(b => b.fraction > 0)) ||
+              (override && r.manualQuotaOverrideUntil === override && Date.parse(override) > Date.now())
+            );
+          if (passed) return resolve({ code, output: r, override: r.manualQuotaOverrideUntil });
+        }
+        const ok = !probe && code === 0 && r?.exitCode === 0 && (
+          isClaude
+            ? r.stdoutJson?.type === 'result' && r.stdoutJson.subtype === 'success' && r.stdoutJson.is_error === false
+            : r.status === 'SUCCESS'
+        );
+        const output = isClaude ? r?.stdoutJson?.result : r?.response;
+        if (ok && typeof output === 'string' && output.trim()) return resolve({ code, output, override: r.manualQuotaOverrideUntil });
       }
-      const ok = !probe && code === 0 && r?.exitCode === 0 && (
-        isClaude
-          ? r.stdoutJson?.type === 'result' && r.stdoutJson.subtype === 'success' && r.stdoutJson.is_error === false
-          : r.status === 'SUCCESS'
-      );
-      const output = isClaude ? r?.stdoutJson?.result : r?.response;
-      if (ok && typeof output === 'string' && output.trim()) return resolve({ code, output, override: r.manualQuotaOverrideUntil });
       const diagnostic = [stderr, r?.status, r?.stdoutJson?.result, r?.spawnError?.code].join(' ');
-      const reason = /quota|rate.limit|429|resource exhausted/i.test(diagnostic)
-        ? 'rate_limited'
-        : /timedout|timeout|deadline exceeded/i.test(diagnostic) ? 'timeout' : 'driver_failed';
+      const reason = /unverified placeholder/i.test(diagnostic)
+        ? 'unverified_node_config'
+        : /billing_guard|credits-off-confirmed/i.test(diagnostic)
+          ? 'billing_unconfirmed'
+          : /quota|rate.limit|429|resource exhausted/i.test(diagnostic)
+            ? 'rate_limited'
+            : /timedout|timeout|deadline exceeded/i.test(diagnostic) ? 'timeout' : 'driver_failed';
       resolve({ code, reason, quarantine: reason === 'timeout' || code === null || (code !== 0 && !r && !stderr.trim()) });
     });
     child.stdin.end(input);
@@ -305,16 +413,24 @@ function receipt(status, node_used, fallback_triggered, exit_reason, output = nu
 async function route(t, c, opts, decisions) {
   const conserve = c.budget_mode === 'conserve_codex' && ['code_implement', 'deep_analysis'].includes(t.intent);
   if (conserve && t.require_write) return receipt('split_required', null, false, 'delegate_readonly_patch_first');
+  if (c.orchestrator_rate_limit.enabled && !opts['dry-run'] && !opts.check) {
+    const rate = await locked(() => consumeHourlyRateLimit(c.orchestrator_rate_limit));
+    if (!rate.allowed) return receipt('quota_guard_tripped', null, false, 'orchestrator_rate_limit_exceeded');
+  }
   const chain = [...c.intents[t.intent]];
   if (conserve && !chain.includes('agy')) chain.splice(-1, 0, 'agy');
   for (const [i, node] of chain.entries()) {
     const step = { node };
     decisions.push(step);
+    const isCustom = Boolean(c.custom_nodes && Object.hasOwn(c.custom_nodes, node));
     if (node === 'codex' && conserve && !opts.check) { step.reason = 'codex_budget_reserved'; continue; }
     if (node !== 'codex') {
       if (t.require_write) { step.reason = 'local_write_only'; continue; }
-      if (!opts['allow-' + node]) { step.reason = 'recipient_not_authorized'; continue; }
-      if (!opts.check && node === 'claude' && !opts['credits-off-confirmed']) { step.reason = 'billing_unconfirmed'; continue; }
+      const authorized = isCustom
+        ? Boolean(opts['allow-custom'] || (opts['allow-node'] || []).includes(node))
+        : Boolean(opts['allow-' + node]);
+      if (!authorized) { step.reason = 'recipient_not_authorized'; continue; }
+      if (!opts.check && (node === 'claude' || isCustom) && !opts['credits-off-confirmed']) { step.reason = 'billing_unconfirmed'; continue; }
     }
     if (opts['dry-run']) {
       step.reason = 'simulated';
@@ -324,7 +440,7 @@ async function route(t, c, opts, decisions) {
       step.reason = 'local_controller_available';
       return receipt('checked', node, i > 0, step.reason);
     }
-    const lease = await locked(() => acquire(node, t));
+    const lease = await locked(() => acquire(node, t, c));
     if (lease.reason) { step.reason = lease.reason; continue; }
     if (node === 'codex') {
       let tree;
@@ -341,14 +457,30 @@ async function route(t, c, opts, decisions) {
       }
     }
     const payload = opts.check ? '' : applySubagentPolicy(t.context_payload, c.subagent_policy);
-    const result = await driver(node, c, payload, opts.check, Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity));
+    const timeoutMs = Math.min(c.timeout_ms[t.intent], opts['timeout-ms'] ?? Infinity);
+    let customTree = null;
+    if (isCustom && !opts.check) {
+      try {
+        customTree = allocateTree();
+      } catch {
+        await locked(() => release(lease));
+        step.reason = 'worktree_unavailable';
+        continue;
+      }
+    }
+    let result;
+    try {
+      result = await driver(node, c, payload, opts.check, timeoutMs, customTree ? customTree.worktree : null);
+    } finally {
+      if (customTree) removeTree(customTree.worktree);
+    }
     step.exit_code = result.code;
     if (result.override) step.manual_quota_override_until = result.override;
     if (result.reclaimed) step.tree_terminated = true;
     step.reason = result.reason || (opts.check ? 'preflight_passed' : 'completed');
     await locked(() => {
       if (result.reason && !(result.reason === 'timeout' && result.reclaimed)) {
-        const h = health();
+        const h = health(c);
         h[node] = { failed_at: new Date().toISOString(), until: Date.now() + c.cooldown_ms, reason: result.reason };
         atomic(path.join(state, 'node-health.json'), h);
       }
@@ -397,12 +529,16 @@ async function main() {
         'allow-claude': { type: 'boolean' },
         'credits-off-confirmed': { type: 'boolean' },
         'allow-agy': { type: 'boolean' },
+        'allow-custom': { type: 'boolean' },
+        'allow-node': { type: 'string', multiple: true },
+        'json-stdin': { type: 'boolean' },
         'timeout-ms': { type: 'string' },
         check: { type: 'boolean' },
         'dry-run': { type: 'boolean' },
         finish: { type: 'string' },
       },
     });
+    check(!(o['json-stdin'] && o.finish !== undefined), 'invalid_flags');
     if (o['timeout-ms'] !== undefined) {
       o['timeout-ms'] = Number(o['timeout-ms']);
       check(Number.isSafeInteger(o['timeout-ms']) && o['timeout-ms'] > 0, 'invalid_timeout');

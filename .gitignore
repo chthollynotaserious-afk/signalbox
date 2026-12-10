@@ -1,6 +1,7 @@
 # Local configuration (contains machine-specific paths and settings)
 config/routing.json
 config/local.json
+config/nodes.custom.json
 docs/COLLABORATION-GUIDE.md
 
 # Runtime state, leases, and traces
